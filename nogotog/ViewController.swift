@@ -6,6 +6,7 @@
 //
 
 import AVFoundation
+import AudioToolbox
 import Speech
 import UIKit
 import UserNotifications
@@ -171,6 +172,9 @@ final class ViewController: UIViewController {
     private let addTextButton = UIButton(type: .system)
     private let notesTitleLabel = UILabel()
     private let clearCompletedButton = UIButton(type: .system)
+    private let selectionDeleteButton = UIButton(type: .system)
+    private let selectionMenuButton = UIButton(type: .system)
+    private let selectionActionsStackView = UIStackView()
     private let filterScrollView = UIScrollView()
     private let filterStackView = UIStackView()
     private let filterSelectionBubble = UIVisualEffectView()
@@ -197,8 +201,11 @@ final class ViewController: UIViewController {
     private var selectedFilter: VoiceEntryKind?
     private var isCompletedFilterSelected = false
     private var isFloatingMenuExpanded = false
+    private var isSelectionModeActive = false
+    private var suppressedSelectionTapIndexPath: IndexPath?
     private var pendingDeleteEntryIDs = Set<UUID>()
     private var pendingDeleteIndexPaths = Set<IndexPath>()
+    private var pendingDeleteLastTouchedIndexPath: IndexPath?
     private var dragEntryID: UUID?
     private var dragEntryIDs: [UUID] = []
     private var dragSourceIndexPath: IndexPath?
@@ -290,6 +297,25 @@ final class ViewController: UIViewController {
         clearCompletedButton.isHidden = true
         clearCompletedButton.addTarget(self, action: #selector(handleClearCompletedTap), for: .touchUpInside)
 
+        selectionDeleteButton.translatesAutoresizingMaskIntoConstraints = false
+        selectionDeleteButton.configuration = makeSelectionActionConfiguration(title: "Удалить", foregroundColor: .systemRed)
+        selectionDeleteButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        selectionDeleteButton.addTarget(self, action: #selector(handleSelectionDeleteTap), for: .touchUpInside)
+
+        selectionMenuButton.translatesAutoresizingMaskIntoConstraints = false
+        selectionMenuButton.configuration = makeSelectionMenuConfiguration()
+        selectionMenuButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        selectionMenuButton.showsMenuAsPrimaryAction = true
+
+        selectionActionsStackView.translatesAutoresizingMaskIntoConstraints = false
+        selectionActionsStackView.axis = .horizontal
+        selectionActionsStackView.alignment = .center
+        selectionActionsStackView.spacing = 8
+        selectionActionsStackView.setContentCompressionResistancePriority(.required, for: .horizontal)
+        selectionActionsStackView.addArrangedSubview(selectionDeleteButton)
+        selectionActionsStackView.addArrangedSubview(selectionMenuButton)
+        selectionActionsStackView.isHidden = true
+
         filterScrollView.translatesAutoresizingMaskIntoConstraints = false
         filterScrollView.showsHorizontalScrollIndicator = false
 
@@ -336,6 +362,7 @@ final class ViewController: UIViewController {
         view.addSubview(filterScrollView)
         view.addSubview(notesTitleLabel)
         view.addSubview(clearCompletedButton)
+        view.addSubview(selectionActionsStackView)
         view.addSubview(tableView)
         view.addSubview(emptyLabel)
         view.addSubview(floatingTextButton)
@@ -357,12 +384,15 @@ final class ViewController: UIViewController {
             filterStackView.trailingAnchor.constraint(equalTo: filterScrollView.contentLayoutGuide.trailingAnchor, constant: -16),
             filterStackView.heightAnchor.constraint(equalTo: filterScrollView.frameLayoutGuide.heightAnchor),
 
-            notesTitleLabel.topAnchor.constraint(equalTo: filterScrollView.bottomAnchor, constant: 14),
+            notesTitleLabel.topAnchor.constraint(equalTo: filterScrollView.bottomAnchor, constant: 6),
             notesTitleLabel.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
-            notesTitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: clearCompletedButton.leadingAnchor, constant: -12),
+            notesTitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: selectionActionsStackView.leadingAnchor, constant: -12),
 
             clearCompletedButton.centerYAnchor.constraint(equalTo: notesTitleLabel.centerYAnchor),
             clearCompletedButton.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
+
+            selectionActionsStackView.centerYAnchor.constraint(equalTo: notesTitleLabel.centerYAnchor, constant: -2),
+            selectionActionsStackView.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
 
             tableView.topAnchor.constraint(equalTo: notesTitleLabel.bottomAnchor, constant: 8),
             tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -495,6 +525,54 @@ final class ViewController: UIViewController {
         if #unavailable(iOS 26.0) {
             updatedConfiguration.baseBackgroundColor = UIColor.systemBackground.withAlphaComponent(0.78)
             updatedConfiguration.background.strokeColor = UIColor.systemRed.withAlphaComponent(0.22)
+            updatedConfiguration.background.strokeWidth = 0.9
+            updatedConfiguration.background.visualEffect = UIBlurEffect(style: .systemUltraThinMaterialDark)
+        }
+
+        return updatedConfiguration
+    }
+
+    private func makeSelectionActionConfiguration(title: String, foregroundColor: UIColor) -> UIButton.Configuration {
+        let configuration: UIButton.Configuration
+        if #available(iOS 26.0, *) {
+            configuration = .clearGlass()
+        } else {
+            configuration = .plain()
+        }
+
+        var updatedConfiguration = configuration
+        updatedConfiguration.title = title
+        updatedConfiguration.cornerStyle = .capsule
+        updatedConfiguration.baseForegroundColor = foregroundColor
+        updatedConfiguration.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12)
+
+        if #unavailable(iOS 26.0) {
+            updatedConfiguration.baseBackgroundColor = UIColor.systemBackground.withAlphaComponent(0.78)
+            updatedConfiguration.background.strokeColor = foregroundColor.withAlphaComponent(0.22)
+            updatedConfiguration.background.strokeWidth = 0.9
+            updatedConfiguration.background.visualEffect = UIBlurEffect(style: .systemUltraThinMaterialDark)
+        }
+
+        return updatedConfiguration
+    }
+
+    private func makeSelectionMenuConfiguration() -> UIButton.Configuration {
+        let configuration: UIButton.Configuration
+        if #available(iOS 26.0, *) {
+            configuration = .clearGlass()
+        } else {
+            configuration = .plain()
+        }
+
+        var updatedConfiguration = configuration
+        updatedConfiguration.image = UIImage(systemName: "ellipsis")
+        updatedConfiguration.baseForegroundColor = .label
+        updatedConfiguration.cornerStyle = .capsule
+        updatedConfiguration.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 10, bottom: 10, trailing: 10)
+
+        if #unavailable(iOS 26.0) {
+            updatedConfiguration.baseBackgroundColor = UIColor.systemBackground.withAlphaComponent(0.78)
+            updatedConfiguration.background.strokeColor = UIColor.white.withAlphaComponent(0.16)
             updatedConfiguration.background.strokeWidth = 0.9
             updatedConfiguration.background.visualEffect = UIBlurEffect(style: .systemUltraThinMaterialDark)
         }
@@ -705,7 +783,10 @@ final class ViewController: UIViewController {
             notesTitleLabel.text = "Все записи"
         }
 
-        clearCompletedButton.isHidden = !isCompletedFilterSelected
+        let hasSelection = !pendingDeleteEntryIDs.isEmpty
+        clearCompletedButton.isHidden = !isCompletedFilterSelected || hasSelection
+        selectionActionsStackView.isHidden = !isSelectionModeActive
+        selectionMenuButton.menu = makeSelectionMenu()
     }
 
     private func filteredEntries() -> [VoiceEntry] {
@@ -938,6 +1019,223 @@ final class ViewController: UIViewController {
             self.prepareFeedbackGenerators()
         })
         present(alert, animated: true)
+    }
+
+    @objc
+    private func handleSelectionDeleteTap() {
+        presentDeleteSelectionConfirmation()
+    }
+
+    private func makeSelectionMenu() -> UIMenu? {
+        guard isSelectionModeActive else {
+            return nil
+        }
+
+        let kindActions = VoiceEntryKind.allCases.map { kind in
+            UIAction(title: kind.title) { [weak self] _ in
+                self?.applySelectionKind(kind)
+            }
+        }
+
+        let changeKindMenu = UIMenu(title: "Изменить тип", options: .displayInline, children: kindActions)
+        let completeAction = UIAction(title: "Готово") { [weak self] _ in
+            self?.completeSelectedEntries()
+        }
+
+        return UIMenu(children: [changeKindMenu, completeAction])
+    }
+
+    private func presentCompletionCelebration() {
+        let container = UIView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.isUserInteractionEnabled = false
+        container.alpha = 0
+        view.addSubview(container)
+
+        NSLayoutConstraint.activate([
+            container.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            container.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -32),
+            container.widthAnchor.constraint(equalToConstant: 180),
+            container.heightAnchor.constraint(equalToConstant: 180)
+        ])
+
+        let blobView = UIVisualEffectView()
+        blobView.translatesAutoresizingMaskIntoConstraints = false
+        blobView.clipsToBounds = true
+        blobView.layer.cornerCurve = .continuous
+        blobView.layer.cornerRadius = 28
+        blobView.transform = CGAffineTransform(scaleX: 0.82, y: 0.82)
+        if #available(iOS 26.0, *) {
+            let glassEffect = UIGlassEffect(style: .clear)
+            glassEffect.tintColor = UIColor.white.withAlphaComponent(0.06)
+            blobView.effect = glassEffect
+        } else {
+            blobView.effect = UIBlurEffect(style: .systemUltraThinMaterialDark)
+            blobView.contentView.backgroundColor = UIColor.white.withAlphaComponent(0.03)
+            blobView.layer.borderWidth = 0.8
+            blobView.layer.borderColor = UIColor.white.withAlphaComponent(0.1).cgColor
+        }
+        container.addSubview(blobView)
+
+        let blobWidthConstraint = blobView.widthAnchor.constraint(equalToConstant: 118)
+        let blobHeightConstraint = blobView.heightAnchor.constraint(equalToConstant: 56)
+
+        let highlightView = UIView()
+        highlightView.translatesAutoresizingMaskIntoConstraints = false
+        highlightView.isUserInteractionEnabled = false
+        highlightView.backgroundColor = UIColor.white.withAlphaComponent(0.18)
+        highlightView.layer.cornerCurve = .continuous
+        highlightView.layer.cornerRadius = 10
+        highlightView.transform = CGAffineTransform(rotationAngle: -0.28)
+        blobView.contentView.addSubview(highlightView)
+
+        let checkmarkView = UIImageView(image: UIImage(systemName: "checkmark"))
+        checkmarkView.translatesAutoresizingMaskIntoConstraints = false
+        checkmarkView.tintColor = UIColor.white.withAlphaComponent(0.96)
+        checkmarkView.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 31, weight: .semibold)
+        checkmarkView.alpha = 0
+        checkmarkView.transform = CGAffineTransform(scaleX: 0.78, y: 0.78)
+        blobView.contentView.addSubview(checkmarkView)
+
+        let sparkleLeading = UIImageView(image: UIImage(systemName: "sparkles"))
+        sparkleLeading.translatesAutoresizingMaskIntoConstraints = false
+        sparkleLeading.tintColor = UIColor.white.withAlphaComponent(0.58)
+        sparkleLeading.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 12, weight: .regular)
+        sparkleLeading.alpha = 0
+        container.addSubview(sparkleLeading)
+
+        let sparkleTrailing = UIImageView(image: UIImage(systemName: "sparkles"))
+        sparkleTrailing.translatesAutoresizingMaskIntoConstraints = false
+        sparkleTrailing.tintColor = UIColor.white.withAlphaComponent(0.46)
+        sparkleTrailing.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 10, weight: .regular)
+        sparkleTrailing.alpha = 0
+        container.addSubview(sparkleTrailing)
+
+        NSLayoutConstraint.activate([
+            blobView.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            blobView.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            blobWidthConstraint,
+            blobHeightConstraint,
+
+            highlightView.leadingAnchor.constraint(equalTo: blobView.contentView.leadingAnchor, constant: 16),
+            highlightView.topAnchor.constraint(equalTo: blobView.contentView.topAnchor, constant: 10),
+            highlightView.widthAnchor.constraint(equalToConstant: 44),
+            highlightView.heightAnchor.constraint(equalToConstant: 14),
+
+            checkmarkView.centerXAnchor.constraint(equalTo: blobView.contentView.centerXAnchor),
+            checkmarkView.centerYAnchor.constraint(equalTo: blobView.contentView.centerYAnchor),
+
+            sparkleLeading.centerXAnchor.constraint(equalTo: blobView.leadingAnchor, constant: -8),
+            sparkleLeading.centerYAnchor.constraint(equalTo: blobView.topAnchor, constant: 8),
+
+            sparkleTrailing.centerXAnchor.constraint(equalTo: blobView.trailingAnchor, constant: 8),
+            sparkleTrailing.centerYAnchor.constraint(equalTo: blobView.topAnchor, constant: -2)
+        ])
+
+        AudioServicesPlaySystemSound(1113)
+        successFeedback.notificationOccurred(.success)
+        prepareFeedbackGenerators()
+
+        UIView.animate(
+            withDuration: 0.42,
+            delay: 0,
+            usingSpringWithDamping: 0.84,
+            initialSpringVelocity: 0.08,
+            options: [.beginFromCurrentState, .curveEaseOut]
+        ) {
+            container.alpha = 1
+            blobView.transform = .identity
+            blobWidthConstraint.constant = 92
+            blobHeightConstraint.constant = 72
+            blobView.layer.cornerRadius = 36
+            highlightView.alpha = 0.64
+            container.layoutIfNeeded()
+        }
+
+        UIView.animate(
+            withDuration: 0.3,
+            delay: 0.18,
+            usingSpringWithDamping: 0.9,
+            initialSpringVelocity: 0.06,
+            options: [.beginFromCurrentState, .curveEaseOut]
+        ) {
+            blobWidthConstraint.constant = 86
+            blobHeightConstraint.constant = 86
+            blobView.layer.cornerRadius = 43
+            highlightView.transform = CGAffineTransform(rotationAngle: -0.2).scaledBy(x: 0.76, y: 0.82)
+            highlightView.alpha = 0.34
+            container.layoutIfNeeded()
+        }
+
+        UIView.animate(
+            withDuration: 0.22,
+            delay: 0.26,
+            usingSpringWithDamping: 0.92,
+            initialSpringVelocity: 0.04,
+            options: [.beginFromCurrentState, .curveEaseOut]
+        ) {
+            checkmarkView.alpha = 1
+            checkmarkView.transform = .identity
+        }
+
+        UIView.animate(
+            withDuration: 0.26,
+            delay: 0.34,
+            options: [.beginFromCurrentState, .curveEaseOut]
+        ) {
+            sparkleLeading.alpha = 0.9
+            sparkleLeading.transform = CGAffineTransform(translationX: -6, y: -7)
+            sparkleTrailing.alpha = 0.8
+            sparkleTrailing.transform = CGAffineTransform(translationX: 6, y: -6)
+        }
+
+        UIView.animate(
+            withDuration: 0.28,
+            delay: 0.7,
+            options: [.beginFromCurrentState, .curveEaseIn]
+        ) {
+            container.alpha = 0
+            blobView.transform = CGAffineTransform(scaleX: 0.96, y: 0.96).translatedBy(x: 0, y: -5)
+            sparkleLeading.alpha = 0
+            sparkleTrailing.alpha = 0
+            highlightView.alpha = 0.12
+        } completion: { _ in
+            container.removeFromSuperview()
+        }
+    }
+
+    private func applySelectionKind(_ kind: VoiceEntryKind) {
+        guard !pendingDeleteEntryIDs.isEmpty else {
+            return
+        }
+
+        for index in entries.indices where pendingDeleteEntryIDs.contains(entries[index].id) {
+            entries[index].kind = kind
+            entries[index].isCompleted = false
+            reminderScheduler.updateNotification(for: entries[index])
+        }
+
+        store.save(entries)
+        clearPendingDeleteSelection()
+        tableView.reloadData()
+        updateEmptyState()
+    }
+
+    private func completeSelectedEntries() {
+        guard !pendingDeleteEntryIDs.isEmpty else {
+            return
+        }
+
+        for index in entries.indices where pendingDeleteEntryIDs.contains(entries[index].id) {
+            entries[index].isCompleted = true
+            reminderScheduler.updateNotification(for: entries[index])
+        }
+
+        store.save(entries)
+        clearPendingDeleteSelection()
+        tableView.reloadData()
+        updateEmptyState()
+        presentCompletionCelebration()
     }
 
     private func startRecording() {
@@ -1367,13 +1665,16 @@ final class ViewController: UIViewController {
 
         switch gesture.state {
         case .began:
+            isSelectionModeActive = true
             pendingDeleteEntryIDs.removeAll()
             pendingDeleteIndexPaths.removeAll()
+            pendingDeleteLastTouchedIndexPath = nil
             if let indexPath = tableView.indexPathForRow(at: location) {
                 dragSourceIndexPath = indexPath
                 dragEntryID = filteredEntries()[indexPath.section].id
+                suppressedSelectionTapIndexPath = indexPath
             }
-            addPendingDeleteSelection(at: location)
+            togglePendingDeleteSelection(at: location)
         case .changed:
             if shouldActivateCategoryDrag(at: viewLocation) || isCategoryDragActive {
                 if !isCategoryDragActive {
@@ -1381,13 +1682,11 @@ final class ViewController: UIViewController {
                 }
                 updateCategoryDrag(at: viewLocation)
             } else if !isCategoryDragActive {
-                addPendingDeleteSelection(at: location)
+                togglePendingDeleteSelection(at: location)
             }
         case .ended:
             if isCategoryDragActive {
                 finishCategoryDrag()
-            } else {
-                presentDeleteSelectionConfirmation()
             }
         case .cancelled, .failed:
             clearPendingDeleteSelection()
@@ -1432,7 +1731,14 @@ final class ViewController: UIViewController {
 
         for index in 0..<snapshotCount {
             let sourceCell = sourceCells[index]
-            let snapshot = sourceCell.snapshotView(afterScreenUpdates: false) ?? UIView(frame: sourceCell.bounds)
+            if let glowView = sourceCell.contentView.viewWithTag(9984) {
+                glowView.removeFromSuperview()
+            }
+            sourceCell.setNeedsLayout()
+            sourceCell.layoutIfNeeded()
+            sourceCell.contentView.setNeedsLayout()
+            sourceCell.contentView.layoutIfNeeded()
+            let snapshot = sourceCell.snapshotView(afterScreenUpdates: true) ?? UIView(frame: sourceCell.bounds)
             snapshot.frame = CGRect(
                 x: sourceFrame.midX - (bubbleWidth / 2),
                 y: sourceFrame.midY - (bubbleHeight / 2),
@@ -1507,21 +1813,33 @@ final class ViewController: UIViewController {
 
         let entryIDsToMove = dragEntryIDs.isEmpty ? [dragEntryID].compactMap { $0 } : dragEntryIDs
         guard !entryIDsToMove.isEmpty,
-              let targetButton = dragHoveredFilterButton,
-              let targetKind = kindForTag(targetButton.tag) else {
+              let targetButton = dragHoveredFilterButton else {
             return
         }
 
-        for index in entries.indices where entryIDsToMove.contains(entries[index].id) {
-            entries[index].kind = targetKind
-            entries[index].isCompleted = false
-            reminderScheduler.updateNotification(for: entries[index])
+        if targetButton.tag == completedFilterTag {
+            for index in entries.indices where entryIDsToMove.contains(entries[index].id) {
+                entries[index].isCompleted = true
+                reminderScheduler.updateNotification(for: entries[index])
+            }
+        } else if let targetKind = kindForTag(targetButton.tag) {
+            for index in entries.indices where entryIDsToMove.contains(entries[index].id) {
+                entries[index].kind = targetKind
+                entries[index].isCompleted = false
+                reminderScheduler.updateNotification(for: entries[index])
+            }
+        } else {
+            return
         }
         store.save(entries)
         tableView.reloadData()
         updateEmptyState()
-        successFeedback.notificationOccurred(.success)
-        prepareFeedbackGenerators()
+        if targetButton.tag == completedFilterTag {
+            presentCompletionCelebration()
+        } else {
+            successFeedback.notificationOccurred(.success)
+            prepareFeedbackGenerators()
+        }
     }
 
     private func cancelCategoryDrag() {
@@ -1704,20 +2022,54 @@ final class ViewController: UIViewController {
         }
     }
 
-    private func addPendingDeleteSelection(at location: CGPoint) {
+    private func togglePendingDeleteSelection(at location: CGPoint) {
         guard let indexPath = tableView.indexPathForRow(at: location) else {
             return
         }
 
+        guard pendingDeleteLastTouchedIndexPath != indexPath else {
+            return
+        }
+        pendingDeleteLastTouchedIndexPath = indexPath
+
         let entry = filteredEntries()[indexPath.section]
-        guard pendingDeleteEntryIDs.insert(entry.id).inserted else {
+        if pendingDeleteEntryIDs.contains(entry.id) {
+            pendingDeleteEntryIDs.remove(entry.id)
+            pendingDeleteIndexPaths.remove(indexPath)
+            if let cell = tableView.cellForRow(at: indexPath) {
+                applyPendingDeleteAppearance(to: cell, selected: false)
+            }
             return
         }
 
+        pendingDeleteEntryIDs.insert(entry.id)
         pendingDeleteIndexPaths.insert(indexPath)
         if let cell = tableView.cellForRow(at: indexPath) {
             applyPendingDeleteAppearance(to: cell, selected: true)
         }
+        updateNotesTitle()
+    }
+
+    private func togglePendingDeleteSelection(at indexPath: IndexPath) {
+        guard indexPath.section < filteredEntries().count else {
+            return
+        }
+
+        let entry = filteredEntries()[indexPath.section]
+        if pendingDeleteEntryIDs.contains(entry.id) {
+            pendingDeleteEntryIDs.remove(entry.id)
+            pendingDeleteIndexPaths.remove(indexPath)
+            if let cell = tableView.cellForRow(at: indexPath) {
+                applyPendingDeleteAppearance(to: cell, selected: false)
+            }
+        } else {
+            pendingDeleteEntryIDs.insert(entry.id)
+            pendingDeleteIndexPaths.insert(indexPath)
+            if let cell = tableView.cellForRow(at: indexPath) {
+                applyPendingDeleteAppearance(to: cell, selected: true)
+            }
+        }
+        updateNotesTitle()
     }
 
     private func presentDeleteSelectionConfirmation() {
@@ -1754,8 +2106,12 @@ final class ViewController: UIViewController {
                 applyPendingDeleteAppearance(to: cell, selected: false)
             }
         }
+        isSelectionModeActive = false
         pendingDeleteEntryIDs.removeAll()
         pendingDeleteIndexPaths.removeAll()
+        pendingDeleteLastTouchedIndexPath = nil
+        suppressedSelectionTapIndexPath = nil
+        updateNotesTitle()
     }
 
     private func configureEntryGlassBackground(for cell: UITableViewCell) {
@@ -1841,6 +2197,246 @@ final class ViewController: UIViewController {
         chevronView.alpha = isVisible ? 0.92 : 0
     }
 
+    private func applySelectionGlow(to cell: UITableViewCell, active: Bool) {
+        let glowTag = 9984
+        if let existingGlow = cell.contentView.viewWithTag(glowTag) {
+            guard active else {
+                existingGlow.layer.removeAllAnimations()
+                existingGlow.layer.sublayers?.forEach { $0.removeAllAnimations() }
+                existingGlow.removeFromSuperview()
+                return
+            }
+            return
+        }
+
+        guard active else {
+            return
+        }
+
+        let glowView = UIView()
+        glowView.tag = glowTag
+        glowView.translatesAutoresizingMaskIntoConstraints = false
+        glowView.isUserInteractionEnabled = false
+        glowView.backgroundColor = .clear
+        glowView.layer.cornerRadius = 24
+        glowView.layer.cornerCurve = .continuous
+        glowView.clipsToBounds = true
+
+        let blobLayer = CAGradientLayer()
+        blobLayer.type = .radial
+        blobLayer.colors = [
+            UIColor.systemTeal.withAlphaComponent(0.24).cgColor,
+            UIColor.systemBlue.withAlphaComponent(0.12).cgColor,
+            UIColor.clear.cgColor
+        ]
+        blobLayer.locations = [0, 0.45, 1]
+        blobLayer.startPoint = CGPoint(x: 0.5, y: 0.5)
+        blobLayer.endPoint = CGPoint(x: 1, y: 1)
+        blobLayer.opacity = 0.95
+
+        let secondaryBlobLayer = CAGradientLayer()
+        secondaryBlobLayer.type = .radial
+        secondaryBlobLayer.colors = [
+            UIColor.white.withAlphaComponent(0.14).cgColor,
+            UIColor.systemTeal.withAlphaComponent(0.08).cgColor,
+            UIColor.clear.cgColor
+        ]
+        secondaryBlobLayer.locations = [0, 0.38, 1]
+        secondaryBlobLayer.startPoint = CGPoint(x: 0.5, y: 0.5)
+        secondaryBlobLayer.endPoint = CGPoint(x: 1, y: 1)
+        secondaryBlobLayer.opacity = 0.72
+
+        let softEdge = CAGradientLayer()
+        softEdge.type = .axial
+        softEdge.startPoint = CGPoint(x: 0, y: 0.5)
+        softEdge.endPoint = CGPoint(x: 1, y: 0.5)
+        softEdge.colors = [
+            UIColor.clear.cgColor,
+            UIColor.white.withAlphaComponent(0.035).cgColor,
+            UIColor.clear.cgColor
+        ]
+        softEdge.locations = [0, 0.5, 1]
+
+        glowView.layer.addSublayer(blobLayer)
+        glowView.layer.addSublayer(secondaryBlobLayer)
+        glowView.layer.addSublayer(softEdge)
+
+        cell.contentView.insertSubview(glowView, aboveSubview: cell.contentView.subviews.first ?? cell.contentView)
+        NSLayoutConstraint.activate([
+            glowView.topAnchor.constraint(equalTo: cell.contentView.topAnchor),
+            glowView.bottomAnchor.constraint(equalTo: cell.contentView.bottomAnchor),
+            glowView.leadingAnchor.constraint(equalTo: cell.contentView.leadingAnchor),
+            glowView.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor)
+        ])
+        glowView.layoutIfNeeded()
+        let blobWidth = glowView.bounds.width * 1.08
+        let blobHeight = glowView.bounds.height * 1.95
+        blobLayer.frame = CGRect(
+            x: glowView.bounds.midX - (blobWidth / 2),
+            y: glowView.bounds.midY - (blobHeight / 2),
+            width: blobWidth,
+            height: blobHeight
+        )
+        secondaryBlobLayer.frame = CGRect(
+            x: glowView.bounds.midX - (blobWidth * 0.38),
+            y: glowView.bounds.midY - (blobHeight * 0.3),
+            width: blobWidth * 0.76,
+            height: blobHeight * 0.72
+        )
+        softEdge.frame = glowView.bounds
+
+        let orbitCenter = CGPoint(x: glowView.bounds.midX, y: glowView.bounds.midY)
+        let orbitSteps = 24
+        let primaryOrbitValues: [NSValue] = (0...orbitSteps).map { step in
+            let progress = CGFloat(step) / CGFloat(orbitSteps)
+            let angle = progress * .pi * 2
+            let radiusModulation = 0.35 + (0.65 * (sin(angle * 2) + 1) / 2)
+            let radiusX = glowView.bounds.width * 0.34 * radiusModulation
+            let radiusY = glowView.bounds.height * 0.34 * radiusModulation
+            let point = CGPoint(
+                x: orbitCenter.x + cos(angle) * radiusX,
+                y: orbitCenter.y + sin(angle) * radiusY
+            )
+            return NSValue(cgPoint: point)
+        }
+        let secondaryOrbitValues: [NSValue] = (0...orbitSteps).map { step in
+            let progress = CGFloat(step) / CGFloat(orbitSteps)
+            let angle = progress * .pi * 2 + .pi
+            let radiusModulation = 0.35 + (0.65 * (sin((progress * .pi * 2) * 2) + 1) / 2)
+            let radiusX = glowView.bounds.width * 0.34 * radiusModulation
+            let radiusY = glowView.bounds.height * 0.34 * radiusModulation
+            let point = CGPoint(
+                x: orbitCenter.x + cos(angle) * radiusX,
+                y: orbitCenter.y + sin(angle) * radiusY
+            )
+            return NSValue(cgPoint: point)
+        }
+
+        let primaryOrbit = CAKeyframeAnimation(keyPath: "position")
+        primaryOrbit.values = primaryOrbitValues
+        primaryOrbit.keyTimes = (0...orbitSteps).map { NSNumber(value: Double($0) / Double(orbitSteps)) }
+        primaryOrbit.duration = 5.8
+        primaryOrbit.repeatCount = .infinity
+        primaryOrbit.calculationMode = .cubicPaced
+        primaryOrbit.rotationMode = .rotateAuto
+
+        let secondaryOrbit = CAKeyframeAnimation(keyPath: "position")
+        secondaryOrbit.values = secondaryOrbitValues
+        secondaryOrbit.keyTimes = (0...orbitSteps).map { NSNumber(value: Double($0) / Double(orbitSteps)) }
+        secondaryOrbit.duration = 5.8
+        secondaryOrbit.repeatCount = .infinity
+        secondaryOrbit.calculationMode = .cubicPaced
+        secondaryOrbit.rotationMode = .rotateAuto
+
+        let blobScale = CABasicAnimation(keyPath: "transform.scale")
+        blobScale.fromValue = 0.92
+        blobScale.toValue = 1.08
+        blobScale.duration = 2.3
+        blobScale.autoreverses = true
+        blobScale.repeatCount = .infinity
+        blobScale.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+
+        let blobOpacity = CABasicAnimation(keyPath: "opacity")
+        blobOpacity.fromValue = 0.72
+        blobOpacity.toValue = 0.96
+        blobOpacity.duration = 1.9
+        blobOpacity.autoreverses = true
+        blobOpacity.repeatCount = .infinity
+        blobOpacity.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+
+        let secondaryBlobScale = CABasicAnimation(keyPath: "transform.scale")
+        secondaryBlobScale.fromValue = 0.94
+        secondaryBlobScale.toValue = 1.06
+        secondaryBlobScale.duration = 2.6
+        secondaryBlobScale.autoreverses = true
+        secondaryBlobScale.repeatCount = .infinity
+        secondaryBlobScale.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+
+        let primaryColorAnimation = CAKeyframeAnimation(keyPath: "colors")
+        primaryColorAnimation.values = [
+            [
+                UIColor.systemYellow.withAlphaComponent(0.22).cgColor,
+                UIColor.systemOrange.withAlphaComponent(0.1).cgColor,
+                UIColor.clear.cgColor
+            ],
+            [
+                UIColor.systemGreen.withAlphaComponent(0.22).cgColor,
+                UIColor.systemTeal.withAlphaComponent(0.1).cgColor,
+                UIColor.clear.cgColor
+            ],
+            [
+                UIColor.systemRed.withAlphaComponent(0.2).cgColor,
+                UIColor.systemPink.withAlphaComponent(0.1).cgColor,
+                UIColor.clear.cgColor
+            ],
+            [
+                UIColor.systemBlue.withAlphaComponent(0.22).cgColor,
+                UIColor.systemCyan.withAlphaComponent(0.1).cgColor,
+                UIColor.clear.cgColor
+            ],
+            [
+                UIColor.systemPurple.withAlphaComponent(0.22).cgColor,
+                UIColor.systemIndigo.withAlphaComponent(0.1).cgColor,
+                UIColor.clear.cgColor
+            ],
+            [
+                UIColor.systemYellow.withAlphaComponent(0.22).cgColor,
+                UIColor.systemOrange.withAlphaComponent(0.1).cgColor,
+                UIColor.clear.cgColor
+            ]
+        ]
+        primaryColorAnimation.keyTimes = [0, 0.2, 0.4, 0.6, 0.8, 1]
+        primaryColorAnimation.duration = 13.0
+        primaryColorAnimation.repeatCount = .infinity
+        primaryColorAnimation.calculationMode = .linear
+
+        let secondaryColorAnimation = CAKeyframeAnimation(keyPath: "colors")
+        secondaryColorAnimation.values = [
+            [
+                UIColor.white.withAlphaComponent(0.14).cgColor,
+                UIColor.systemYellow.withAlphaComponent(0.06).cgColor,
+                UIColor.clear.cgColor
+            ],
+            [
+                UIColor.white.withAlphaComponent(0.12).cgColor,
+                UIColor.systemGreen.withAlphaComponent(0.06).cgColor,
+                UIColor.clear.cgColor
+            ],
+            [
+                UIColor.white.withAlphaComponent(0.13).cgColor,
+                UIColor.systemRed.withAlphaComponent(0.06).cgColor,
+                UIColor.clear.cgColor
+            ],
+            [
+                UIColor.white.withAlphaComponent(0.11).cgColor,
+                UIColor.systemBlue.withAlphaComponent(0.06).cgColor,
+                UIColor.clear.cgColor
+            ],
+            [
+                UIColor.white.withAlphaComponent(0.14).cgColor,
+                UIColor.systemPurple.withAlphaComponent(0.06).cgColor,
+                UIColor.clear.cgColor
+            ],
+            [
+                UIColor.white.withAlphaComponent(0.14).cgColor,
+                UIColor.systemYellow.withAlphaComponent(0.06).cgColor,
+                UIColor.clear.cgColor
+            ]
+        ]
+        secondaryColorAnimation.keyTimes = [0, 0.2, 0.4, 0.6, 0.8, 1]
+        secondaryColorAnimation.duration = 11.5
+        secondaryColorAnimation.repeatCount = .infinity
+        secondaryColorAnimation.calculationMode = .linear
+
+        blobLayer.add(primaryOrbit, forKey: "selectionBlobOrbit")
+        blobLayer.add(blobScale, forKey: "selectionBlobScale")
+        blobLayer.add(blobOpacity, forKey: "selectionBlobOpacity")
+        blobLayer.add(primaryColorAnimation, forKey: "selectionBlobColors")
+        secondaryBlobLayer.add(secondaryOrbit, forKey: "selectionSecondBlobOrbit")
+        secondaryBlobLayer.add(secondaryBlobScale, forKey: "selectionSecondBlobScale")
+        secondaryBlobLayer.add(secondaryColorAnimation, forKey: "selectionSecondBlobColors")
+    }
+
     private func applyCompletedBadge(to cell: UITableViewCell, isCompleted: Bool) {
         let badgeTag = 9983
         if let existingBadge = cell.contentView.viewWithTag(badgeTag) {
@@ -1888,7 +2484,7 @@ final class ViewController: UIViewController {
         cell.contentView.addSubview(badge)
 
         NSLayoutConstraint.activate([
-            badge.topAnchor.constraint(equalTo: cell.contentView.topAnchor, constant: 10),
+            badge.topAnchor.constraint(equalTo: cell.contentView.topAnchor, constant: 6),
             badge.leadingAnchor.constraint(equalTo: cell.contentView.leadingAnchor, constant: 10),
             badge.heightAnchor.constraint(equalToConstant: 26),
 
@@ -1904,6 +2500,7 @@ final class ViewController: UIViewController {
     private func applyPendingDeleteAppearance(to cell: UITableViewCell, selected: Bool) {
         configureEntryGlassBackground(for: cell)
         configureEntryChevron(for: cell)
+        applySelectionGlow(to: cell, active: selected)
         var background = cell.backgroundConfiguration ?? UIBackgroundConfiguration.listCell()
         background.cornerRadius = 24
         background.backgroundColor = .clear
@@ -2004,7 +2601,7 @@ extension ViewController: UITableViewDataSource {
         content.textProperties.font = .preferredFont(forTextStyle: .body)
         content.textProperties.numberOfLines = 3
         content.textProperties.lineBreakMode = .byTruncatingTail
-        content.directionalLayoutMargins.top = entry.isCompleted ? 34 : 10
+        content.directionalLayoutMargins.top = entry.isCompleted ? 38 : 10
         content.directionalLayoutMargins.bottom = 10
         content.directionalLayoutMargins.leading = 16
         content.directionalLayoutMargins.trailing = (isCompletedFilterSelected || entry.isCompleted) ? 16 : 34
@@ -2056,12 +2653,9 @@ extension ViewController: UITableViewDelegate {
                 tableView.reloadData()
             }
             updateEmptyState()
-            successFeedback.notificationOccurred(.success)
-            prepareFeedbackGenerators()
+            presentCompletionCelebration()
             return
         }
-
-        successFeedback.notificationOccurred(.success)
 
         UIView.animateKeyframes(
             withDuration: 0.52,
@@ -2089,7 +2683,7 @@ extension ViewController: UITableViewDelegate {
                 tableView.deleteSections(IndexSet(integer: indexPath.section), with: .fade)
             }
             self.updateEmptyState()
-            self.prepareFeedbackGenerators()
+            self.presentCompletionCelebration()
         }
     }
 
@@ -2097,6 +2691,17 @@ extension ViewController: UITableViewDelegate {
         tableView.deselectRow(at: indexPath, animated: true)
 
         let entry = filteredEntries()[indexPath.section]
+        if isSelectionModeActive {
+            if suppressedSelectionTapIndexPath == indexPath {
+                suppressedSelectionTapIndexPath = nil
+                return
+            }
+            togglePendingDeleteSelection(at: indexPath)
+            if pendingDeleteEntryIDs.isEmpty {
+                clearPendingDeleteSelection()
+            }
+            return
+        }
         if isCompletedFilterSelected || entry.isCompleted {
             return
         }
@@ -2135,7 +2740,7 @@ extension ViewController: UITableViewDelegate {
 
         deleteAction.backgroundColor = .systemRed
         let configuration = UISwipeActionsConfiguration(actions: [deleteAction])
-        configuration.performsFirstActionWithFullSwipe = false
+        configuration.performsFirstActionWithFullSwipe = true
         return configuration
     }
 
@@ -2493,6 +3098,19 @@ final class EntryDetailViewController: UIViewController {
             })
         }
 
+        let completedTitle = entry.isCompleted ? "Выполнено ✓" : "Выполнено"
+        alert.addAction(UIAlertAction(title: completedTitle, style: .default) { _ in
+            self.entry.isCompleted = true
+            self.kindLabel.text = "Категория: Выполнено"
+            self.refreshDeadlineLabel()
+            self.onSave(self.entry)
+            self.reminderScheduler.updateNotification(for: self.entry)
+            self.presentCompletionCelebration()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.82) {
+                self.dismiss(animated: true)
+            }
+        })
+
         alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
 
         if let popover = alert.popoverPresentationController {
@@ -2500,6 +3118,160 @@ final class EntryDetailViewController: UIViewController {
         }
 
         present(alert, animated: true)
+    }
+
+    private func presentCompletionCelebration() {
+        let container = UIView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.isUserInteractionEnabled = false
+        container.alpha = 0
+        view.addSubview(container)
+
+        NSLayoutConstraint.activate([
+            container.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            container.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -32),
+            container.widthAnchor.constraint(equalToConstant: 180),
+            container.heightAnchor.constraint(equalToConstant: 180)
+        ])
+
+        let blobView = UIVisualEffectView()
+        blobView.translatesAutoresizingMaskIntoConstraints = false
+        blobView.clipsToBounds = true
+        blobView.layer.cornerCurve = .continuous
+        blobView.layer.cornerRadius = 28
+        blobView.transform = CGAffineTransform(scaleX: 0.82, y: 0.82)
+        if #available(iOS 26.0, *) {
+            let glassEffect = UIGlassEffect(style: .clear)
+            glassEffect.tintColor = UIColor.white.withAlphaComponent(0.06)
+            blobView.effect = glassEffect
+        } else {
+            blobView.effect = UIBlurEffect(style: .systemUltraThinMaterialDark)
+            blobView.contentView.backgroundColor = UIColor.white.withAlphaComponent(0.03)
+            blobView.layer.borderWidth = 0.8
+            blobView.layer.borderColor = UIColor.white.withAlphaComponent(0.1).cgColor
+        }
+        container.addSubview(blobView)
+
+        let blobWidthConstraint = blobView.widthAnchor.constraint(equalToConstant: 118)
+        let blobHeightConstraint = blobView.heightAnchor.constraint(equalToConstant: 56)
+
+        let highlightView = UIView()
+        highlightView.translatesAutoresizingMaskIntoConstraints = false
+        highlightView.isUserInteractionEnabled = false
+        highlightView.backgroundColor = UIColor.white.withAlphaComponent(0.18)
+        highlightView.layer.cornerCurve = .continuous
+        highlightView.layer.cornerRadius = 10
+        highlightView.transform = CGAffineTransform(rotationAngle: -0.28)
+        blobView.contentView.addSubview(highlightView)
+
+        let checkmarkView = UIImageView(image: UIImage(systemName: "checkmark"))
+        checkmarkView.translatesAutoresizingMaskIntoConstraints = false
+        checkmarkView.tintColor = UIColor.white.withAlphaComponent(0.96)
+        checkmarkView.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 31, weight: .semibold)
+        checkmarkView.alpha = 0
+        checkmarkView.transform = CGAffineTransform(scaleX: 0.78, y: 0.78)
+        blobView.contentView.addSubview(checkmarkView)
+
+        let sparkleLeading = UIImageView(image: UIImage(systemName: "sparkles"))
+        sparkleLeading.translatesAutoresizingMaskIntoConstraints = false
+        sparkleLeading.tintColor = UIColor.white.withAlphaComponent(0.58)
+        sparkleLeading.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 12, weight: .regular)
+        sparkleLeading.alpha = 0
+        container.addSubview(sparkleLeading)
+
+        let sparkleTrailing = UIImageView(image: UIImage(systemName: "sparkles"))
+        sparkleTrailing.translatesAutoresizingMaskIntoConstraints = false
+        sparkleTrailing.tintColor = UIColor.white.withAlphaComponent(0.46)
+        sparkleTrailing.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 10, weight: .regular)
+        sparkleTrailing.alpha = 0
+        container.addSubview(sparkleTrailing)
+
+        NSLayoutConstraint.activate([
+            blobView.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            blobView.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            blobWidthConstraint,
+            blobHeightConstraint,
+
+            highlightView.leadingAnchor.constraint(equalTo: blobView.contentView.leadingAnchor, constant: 16),
+            highlightView.topAnchor.constraint(equalTo: blobView.contentView.topAnchor, constant: 10),
+            highlightView.widthAnchor.constraint(equalToConstant: 44),
+            highlightView.heightAnchor.constraint(equalToConstant: 14),
+
+            checkmarkView.centerXAnchor.constraint(equalTo: blobView.contentView.centerXAnchor),
+            checkmarkView.centerYAnchor.constraint(equalTo: blobView.contentView.centerYAnchor),
+            sparkleLeading.centerXAnchor.constraint(equalTo: blobView.leadingAnchor, constant: -8),
+            sparkleLeading.centerYAnchor.constraint(equalTo: blobView.topAnchor, constant: 8),
+            sparkleTrailing.centerXAnchor.constraint(equalTo: blobView.trailingAnchor, constant: 8),
+            sparkleTrailing.centerYAnchor.constraint(equalTo: blobView.topAnchor, constant: -2)
+        ])
+
+        AudioServicesPlaySystemSound(1113)
+        UIView.animate(
+            withDuration: 0.42,
+            delay: 0,
+            usingSpringWithDamping: 0.84,
+            initialSpringVelocity: 0.08,
+            options: [.beginFromCurrentState, .curveEaseOut]
+        ) {
+            container.alpha = 1
+            blobView.transform = .identity
+            blobWidthConstraint.constant = 92
+            blobHeightConstraint.constant = 72
+            blobView.layer.cornerRadius = 36
+            highlightView.alpha = 0.64
+            container.layoutIfNeeded()
+        }
+
+        UIView.animate(
+            withDuration: 0.3,
+            delay: 0.18,
+            usingSpringWithDamping: 0.9,
+            initialSpringVelocity: 0.06,
+            options: [.beginFromCurrentState, .curveEaseOut]
+        ) {
+            blobWidthConstraint.constant = 86
+            blobHeightConstraint.constant = 86
+            blobView.layer.cornerRadius = 43
+            highlightView.transform = CGAffineTransform(rotationAngle: -0.2).scaledBy(x: 0.76, y: 0.82)
+            highlightView.alpha = 0.34
+            container.layoutIfNeeded()
+        }
+
+        UIView.animate(
+            withDuration: 0.22,
+            delay: 0.26,
+            usingSpringWithDamping: 0.92,
+            initialSpringVelocity: 0.04,
+            options: [.beginFromCurrentState, .curveEaseOut]
+        ) {
+            checkmarkView.alpha = 1
+            checkmarkView.transform = .identity
+        }
+
+        UIView.animate(
+            withDuration: 0.26,
+            delay: 0.34,
+            options: [.beginFromCurrentState, .curveEaseOut]
+        ) {
+            sparkleLeading.alpha = 0.9
+            sparkleLeading.transform = CGAffineTransform(translationX: -6, y: -7)
+            sparkleTrailing.alpha = 0.8
+            sparkleTrailing.transform = CGAffineTransform(translationX: 6, y: -6)
+        }
+
+        UIView.animate(
+            withDuration: 0.28,
+            delay: 0.7,
+            options: [.beginFromCurrentState, .curveEaseIn]
+        ) {
+            container.alpha = 0
+            blobView.transform = CGAffineTransform(scaleX: 0.96, y: 0.96).translatedBy(x: 0, y: -5)
+            sparkleLeading.alpha = 0
+            sparkleTrailing.alpha = 0
+            highlightView.alpha = 0.12
+        } completion: { _ in
+            container.removeFromSuperview()
+        }
     }
 
     @objc
