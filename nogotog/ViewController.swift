@@ -17,6 +17,7 @@ enum VoiceEntryKind: String, CaseIterable, Codable {
     case note
     case idea
     case event
+    case password
     case reminder
     case other
 
@@ -32,6 +33,8 @@ enum VoiceEntryKind: String, CaseIterable, Codable {
             return "Идея"
         case .event:
             return "Событие"
+        case .password:
+            return "Пароли"
         case .reminder:
             return "Напоминание"
         case .other:
@@ -78,6 +81,34 @@ struct VoiceEntry: Codable, Identifiable {
         deadline = try container.decodeIfPresent(Date.self, forKey: .deadline)
         subtasks = try container.decodeIfPresent([VoiceSubtask].self, forKey: .subtasks) ?? []
         isCompleted = try container.decodeIfPresent(Bool.self, forKey: .isCompleted) ?? false
+    }
+
+    var passwordParts: (service: String, password: String)? {
+        guard kind == .password else {
+            return nil
+        }
+
+        let parts = text.components(separatedBy: .newlines)
+        let service = parts.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let password = parts.dropFirst().joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !service.isEmpty || !password.isEmpty else {
+            return nil
+        }
+
+        return (service: service, password: password)
+    }
+
+    var cardDisplayText: String {
+        passwordParts?.service ?? text
+    }
+
+    func passwordDetailText(isPasswordVisible: Bool) -> String {
+        guard let passwordParts else {
+            return text
+        }
+
+        let visiblePassword = isPasswordVisible ? passwordParts.password : String(repeating: "•", count: passwordParts.password.count)
+        return "От: \(passwordParts.service)\nПароль: \(visiblePassword)"
     }
 }
 
@@ -161,7 +192,128 @@ final class ReminderScheduler {
     }
 }
 
+final class EntryCardTransitioningDelegate: NSObject, UIViewControllerTransitioningDelegate {
+    var sourceFrameProvider: (() -> CGRect?)?
+
+    func animationController(forPresented presented: UIViewController, presenting: UIViewController, source: UIViewController) -> UIViewControllerAnimatedTransitioning? {
+        EntryCardPresentAnimator(sourceFrame: sourceFrameProvider?() ?? .zero)
+    }
+
+    func animationController(forDismissed dismissed: UIViewController) -> UIViewControllerAnimatedTransitioning? {
+        EntryCardDismissAnimator(destinationFrame: sourceFrameProvider?() ?? .zero)
+    }
+}
+
+final class EntryCardPresentAnimator: NSObject, UIViewControllerAnimatedTransitioning {
+    private let backdropTag = 991_701
+    private let sourceFrame: CGRect
+
+    init(sourceFrame: CGRect) {
+        self.sourceFrame = sourceFrame
+    }
+
+    func transitionDuration(using transitionContext: (any UIViewControllerContextTransitioning)?) -> TimeInterval {
+        0.48
+    }
+
+    func animateTransition(using transitionContext: any UIViewControllerContextTransitioning) {
+        guard let toViewController = transitionContext.viewController(forKey: .to),
+              let toView = transitionContext.view(forKey: .to) else {
+            transitionContext.completeTransition(false)
+            return
+        }
+
+        let containerView = transitionContext.containerView
+        let finalFrame = transitionContext.finalFrame(for: toViewController)
+        let initialFrame = sourceFrame == .zero
+            ? CGRect(x: containerView.bounds.midX - 80, y: containerView.bounds.midY - 70, width: 160, height: 140)
+            : sourceFrame
+
+        let backdropView = UIView(frame: containerView.bounds)
+        backdropView.tag = backdropTag
+        backdropView.backgroundColor = .black
+        backdropView.alpha = 0
+        containerView.addSubview(backdropView)
+        toView.backgroundColor = .black
+        toView.frame = initialFrame
+        toView.layer.cornerRadius = 24
+        toView.layer.cornerCurve = .continuous
+        toView.clipsToBounds = true
+        containerView.addSubview(toView)
+
+        UIView.animate(
+            withDuration: transitionDuration(using: transitionContext),
+            delay: 0,
+            usingSpringWithDamping: 0.9,
+            initialSpringVelocity: 0.12,
+            options: [.beginFromCurrentState, .curveEaseInOut]
+        ) {
+            backdropView.alpha = 1
+            toView.frame = finalFrame
+            toView.layer.cornerRadius = 0
+        } completion: { finished in
+            toView.frame = finalFrame
+            toView.layer.cornerRadius = 0
+            transitionContext.completeTransition(finished && !transitionContext.transitionWasCancelled)
+        }
+    }
+}
+
+final class EntryCardDismissAnimator: NSObject, UIViewControllerAnimatedTransitioning {
+    private let backdropTag = 991_701
+    private let destinationFrame: CGRect
+
+    init(destinationFrame: CGRect) {
+        self.destinationFrame = destinationFrame
+    }
+
+    func transitionDuration(using transitionContext: (any UIViewControllerContextTransitioning)?) -> TimeInterval {
+        0.36
+    }
+
+    func animateTransition(using transitionContext: any UIViewControllerContextTransitioning) {
+        guard let fromView = transitionContext.view(forKey: .from) else {
+            transitionContext.completeTransition(false)
+            return
+        }
+
+        let containerView = transitionContext.containerView
+        let targetFrame = destinationFrame == .zero
+            ? CGRect(x: containerView.bounds.midX - 80, y: containerView.bounds.maxY - 120, width: 160, height: 120)
+            : destinationFrame
+        let backdropView = containerView.viewWithTag(backdropTag)
+
+        UIView.animate(
+            withDuration: transitionDuration(using: transitionContext),
+            delay: 0,
+            options: [.beginFromCurrentState, .curveEaseInOut]
+        ) {
+            backdropView?.alpha = 0
+            fromView.frame = targetFrame
+            fromView.layer.cornerRadius = 24
+            fromView.alpha = 0.92
+        } completion: { finished in
+            let completed = finished && !transitionContext.transitionWasCancelled
+            if completed {
+                backdropView?.removeFromSuperview()
+                fromView.removeFromSuperview()
+            } else {
+                backdropView?.alpha = 1
+                fromView.alpha = 1
+                fromView.layer.cornerRadius = 0
+            }
+            transitionContext.completeTransition(completed)
+        }
+    }
+}
+
 final class ViewController: UIViewController {
+    private enum EntrySortMode {
+        case natural
+        case createdAscending
+        case deadlineAscending
+    }
+
     private let store = VoiceEntryStore()
     private let reminderScheduler = ReminderScheduler()
     private let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "ru_RU"))
@@ -171,9 +323,12 @@ final class ViewController: UIViewController {
     private let recordButton = UIButton(type: .system)
     private let addTextButton = UIButton(type: .system)
     private let notesTitleLabel = UILabel()
-    private let clearCompletedButton = UIButton(type: .system)
-    private let selectionDeleteButton = UIButton(type: .system)
+    private let sortButton = UIButton(type: .system)
+    private let selectionDeleteButton = UIControl()
+    private let selectionDeleteGlassView = UIVisualEffectView()
+    private let selectionDeleteTitleLabel = UILabel()
     private let selectionMenuButton = UIButton(type: .system)
+    private let browsingActionsStackView = UIStackView()
     private let selectionActionsStackView = UIStackView()
     private let filterScrollView = UIScrollView()
     private let filterStackView = UIStackView()
@@ -200,6 +355,8 @@ final class ViewController: UIViewController {
     private var isRecording = false
     private var selectedFilter: VoiceEntryKind?
     private var isCompletedFilterSelected = false
+    private var currentSortMode: EntrySortMode = .natural
+    private var isShowingCompletedActionsLayout = false
     private var isFloatingMenuExpanded = false
     private var isSelectionModeActive = false
     private var suppressedSelectionTapIndexPath: IndexPath?
@@ -218,6 +375,8 @@ final class ViewController: UIViewController {
     private var dragAutoScrollDisplayLink: CADisplayLink?
     private var dragFilterVisualOffset: CGFloat = 0
     private var dragFilterTargetOffset: CGFloat = 0
+    private var detailTransitionSourceFrame: CGRect?
+    private let detailTransitionDelegate = EntryCardTransitioningDelegate()
     private let selectionFeedback = UISelectionFeedbackGenerator()
     private let softImpactFeedback = UIImpactFeedbackGenerator(style: .soft)
     private let lightImpactFeedback = UIImpactFeedbackGenerator(style: .light)
@@ -231,6 +390,12 @@ final class ViewController: UIViewController {
     }()
     private var filterSelectionLeadingConstraint: NSLayoutConstraint?
     private var filterSelectionWidthConstraint: NSLayoutConstraint?
+    private var notesTitleTrailingToBrowsingConstraint: NSLayoutConstraint?
+    private var browsingActionsCenterYConstraint: NSLayoutConstraint?
+    private var browsingActionsTopConstraint: NSLayoutConstraint?
+    private var browsingActionsLeadingConstraint: NSLayoutConstraint?
+    private var browsingActionsTrailingConstraint: NSLayoutConstraint?
+    private var tableTopConstraint: NSLayoutConstraint?
     private let allFilterTag = -1
     private let completedFilterTag = -2
 
@@ -292,20 +457,54 @@ final class ViewController: UIViewController {
         notesTitleLabel.font = .preferredFont(forTextStyle: .title3)
         notesTitleLabel.text = "Все записи"
 
-        clearCompletedButton.translatesAutoresizingMaskIntoConstraints = false
-        clearCompletedButton.configuration = makeClearCompletedButtonConfiguration()
-        clearCompletedButton.isHidden = true
-        clearCompletedButton.addTarget(self, action: #selector(handleClearCompletedTap), for: .touchUpInside)
+        sortButton.translatesAutoresizingMaskIntoConstraints = false
+        sortButton.configuration = makeSortButtonConfiguration(isCompletedActions: false)
+        sortButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        sortButton.showsMenuAsPrimaryAction = true
 
         selectionDeleteButton.translatesAutoresizingMaskIntoConstraints = false
-        selectionDeleteButton.configuration = makeSelectionActionConfiguration(title: "Удалить", foregroundColor: .systemRed)
+        selectionDeleteButton.clipsToBounds = true
+        selectionDeleteButton.layer.cornerCurve = .continuous
+        selectionDeleteButton.layer.cornerRadius = 21
         selectionDeleteButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         selectionDeleteButton.addTarget(self, action: #selector(handleSelectionDeleteTap), for: .touchUpInside)
+
+        selectionDeleteGlassView.translatesAutoresizingMaskIntoConstraints = false
+        selectionDeleteGlassView.isUserInteractionEnabled = false
+        selectionDeleteGlassView.clipsToBounds = true
+        selectionDeleteGlassView.layer.cornerCurve = .continuous
+        selectionDeleteGlassView.layer.cornerRadius = 21
+        if #available(iOS 26.0, *) {
+            selectionDeleteGlassView.effect = UIGlassEffect(style: .clear)
+        } else {
+            selectionDeleteGlassView.effect = UIBlurEffect(style: .systemUltraThinMaterialDark)
+            selectionDeleteGlassView.contentView.backgroundColor = UIColor.systemBackground.withAlphaComponent(0.78)
+            selectionDeleteGlassView.layer.borderColor = UIColor.systemRed.withAlphaComponent(0.22).cgColor
+            selectionDeleteGlassView.layer.borderWidth = 0.9
+        }
+
+        selectionDeleteTitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        selectionDeleteTitleLabel.text = "Удалить"
+        selectionDeleteTitleLabel.textColor = .systemRed
+        selectionDeleteTitleLabel.font = .preferredFont(forTextStyle: .body)
+        selectionDeleteTitleLabel.textAlignment = .center
+        selectionDeleteTitleLabel.numberOfLines = 1
+        selectionDeleteTitleLabel.adjustsFontForContentSizeCategory = true
+        selectionDeleteGlassView.contentView.addSubview(selectionDeleteTitleLabel)
+        selectionDeleteButton.addSubview(selectionDeleteGlassView)
 
         selectionMenuButton.translatesAutoresizingMaskIntoConstraints = false
         selectionMenuButton.configuration = makeSelectionMenuConfiguration()
         selectionMenuButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         selectionMenuButton.showsMenuAsPrimaryAction = true
+
+        browsingActionsStackView.translatesAutoresizingMaskIntoConstraints = false
+        browsingActionsStackView.axis = .horizontal
+        browsingActionsStackView.alignment = .center
+        browsingActionsStackView.spacing = 8
+        browsingActionsStackView.layer.zPosition = 20
+        browsingActionsStackView.setContentCompressionResistancePriority(.required, for: .horizontal)
+        browsingActionsStackView.addArrangedSubview(sortButton)
 
         selectionActionsStackView.translatesAutoresizingMaskIntoConstraints = false
         selectionActionsStackView.axis = .horizontal
@@ -315,6 +514,8 @@ final class ViewController: UIViewController {
         selectionActionsStackView.addArrangedSubview(selectionDeleteButton)
         selectionActionsStackView.addArrangedSubview(selectionMenuButton)
         selectionActionsStackView.isHidden = true
+        selectionActionsStackView.alpha = 0
+        selectionActionsStackView.transform = CGAffineTransform(translationX: 0, y: -6)
 
         filterScrollView.translatesAutoresizingMaskIntoConstraints = false
         filterScrollView.showsHorizontalScrollIndicator = false
@@ -361,15 +562,29 @@ final class ViewController: UIViewController {
 
         view.addSubview(filterScrollView)
         view.addSubview(notesTitleLabel)
-        view.addSubview(clearCompletedButton)
+        view.addSubview(browsingActionsStackView)
         view.addSubview(selectionActionsStackView)
         view.addSubview(tableView)
         view.addSubview(emptyLabel)
         view.addSubview(floatingTextButton)
         view.addSubview(floatingVoiceButton)
         view.addSubview(floatingMainButton)
+        view.bringSubviewToFront(notesTitleLabel)
+        view.bringSubviewToFront(browsingActionsStackView)
+        view.bringSubviewToFront(selectionActionsStackView)
 
         NSLayoutConstraint.activate([
+            selectionDeleteButton.heightAnchor.constraint(equalToConstant: 42),
+            selectionDeleteButton.widthAnchor.constraint(equalToConstant: 108),
+            selectionDeleteGlassView.topAnchor.constraint(equalTo: selectionDeleteButton.topAnchor),
+            selectionDeleteGlassView.bottomAnchor.constraint(equalTo: selectionDeleteButton.bottomAnchor),
+            selectionDeleteGlassView.leadingAnchor.constraint(equalTo: selectionDeleteButton.leadingAnchor),
+            selectionDeleteGlassView.trailingAnchor.constraint(equalTo: selectionDeleteButton.trailingAnchor),
+            selectionDeleteTitleLabel.topAnchor.constraint(equalTo: selectionDeleteGlassView.contentView.topAnchor, constant: 8),
+            selectionDeleteTitleLabel.bottomAnchor.constraint(equalTo: selectionDeleteGlassView.contentView.bottomAnchor, constant: -8),
+            selectionDeleteTitleLabel.leadingAnchor.constraint(equalTo: selectionDeleteGlassView.contentView.leadingAnchor, constant: 12),
+            selectionDeleteTitleLabel.trailingAnchor.constraint(equalTo: selectionDeleteGlassView.contentView.trailingAnchor, constant: -12),
+
             filterScrollView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
             filterScrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             filterScrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -386,15 +601,10 @@ final class ViewController: UIViewController {
 
             notesTitleLabel.topAnchor.constraint(equalTo: filterScrollView.bottomAnchor, constant: 6),
             notesTitleLabel.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
-            notesTitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: selectionActionsStackView.leadingAnchor, constant: -12),
 
-            clearCompletedButton.centerYAnchor.constraint(equalTo: notesTitleLabel.centerYAnchor),
-            clearCompletedButton.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
-
-            selectionActionsStackView.centerYAnchor.constraint(equalTo: notesTitleLabel.centerYAnchor, constant: -2),
+            selectionActionsStackView.centerYAnchor.constraint(equalTo: notesTitleLabel.centerYAnchor, constant: 8),
             selectionActionsStackView.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
 
-            tableView.topAnchor.constraint(equalTo: notesTitleLabel.bottomAnchor, constant: 8),
             tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
@@ -420,8 +630,18 @@ final class ViewController: UIViewController {
 
         filterSelectionLeadingConstraint = filterSelectionBubble.leadingAnchor.constraint(equalTo: filterScrollView.contentLayoutGuide.leadingAnchor, constant: 16)
         filterSelectionWidthConstraint = filterSelectionBubble.widthAnchor.constraint(equalToConstant: 56)
+        notesTitleTrailingToBrowsingConstraint = notesTitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: browsingActionsStackView.leadingAnchor, constant: -12)
+        browsingActionsCenterYConstraint = browsingActionsStackView.centerYAnchor.constraint(equalTo: notesTitleLabel.centerYAnchor, constant: 6)
+        browsingActionsTopConstraint = browsingActionsStackView.topAnchor.constraint(equalTo: notesTitleLabel.bottomAnchor, constant: 5)
+        browsingActionsLeadingConstraint = browsingActionsStackView.leadingAnchor.constraint(equalTo: notesTitleLabel.leadingAnchor)
+        browsingActionsTrailingConstraint = browsingActionsStackView.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor)
+        tableTopConstraint = tableView.topAnchor.constraint(equalTo: notesTitleLabel.bottomAnchor, constant: 8)
         filterSelectionLeadingConstraint?.isActive = true
         filterSelectionWidthConstraint?.isActive = true
+        notesTitleTrailingToBrowsingConstraint?.isActive = true
+        browsingActionsCenterYConstraint?.isActive = true
+        browsingActionsTrailingConstraint?.isActive = true
+        tableTopConstraint?.isActive = true
     }
 
     private func configureFloatingButtons() {
@@ -580,6 +800,81 @@ final class ViewController: UIViewController {
         return updatedConfiguration
     }
 
+    private func makeSortButtonConfiguration(isCompletedActions: Bool) -> UIButton.Configuration {
+        let configuration: UIButton.Configuration
+        if #available(iOS 26.0, *) {
+            configuration = .clearGlass()
+        } else {
+            configuration = .plain()
+        }
+
+        var updatedConfiguration = configuration
+        updatedConfiguration.image = isCompletedActions ? makeSortActionsImage() : UIImage(systemName: "arrow.up.arrow.down")
+        updatedConfiguration.baseForegroundColor = .label
+        updatedConfiguration.cornerStyle = .capsule
+        updatedConfiguration.contentInsets = isCompletedActions
+            ? NSDirectionalEdgeInsets(top: 3, leading: 7, bottom: 3, trailing: 7)
+            : NSDirectionalEdgeInsets(top: 10, leading: 10, bottom: 10, trailing: 10)
+        updatedConfiguration.buttonSize = isCompletedActions ? .mini : .medium
+
+        if #unavailable(iOS 26.0) {
+            updatedConfiguration.baseBackgroundColor = UIColor.systemBackground.withAlphaComponent(0.78)
+            updatedConfiguration.background.strokeColor = UIColor.white.withAlphaComponent(0.16)
+            updatedConfiguration.background.strokeWidth = 0.9
+            updatedConfiguration.background.visualEffect = UIBlurEffect(style: .systemUltraThinMaterialDark)
+        }
+
+        return updatedConfiguration
+    }
+
+    private func makeSortActionsImage() -> UIImage? {
+        let pointSize: CGFloat = 8
+        let trashConfig = UIImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
+        let sortConfig = UIImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
+
+        guard
+            let trashImage = UIImage(systemName: "trash", withConfiguration: trashConfig),
+            let sortImage = UIImage(systemName: "arrow.up.arrow.down", withConfiguration: sortConfig)
+        else {
+            return UIImage(systemName: "ellipsis")
+        }
+
+        let spacing: CGFloat = 2
+        let dividerWidth: CGFloat = 1
+        let sidePadding: CGFloat = 0
+        let imageHeight = max(trashImage.size.height, sortImage.size.height)
+        let canvasSize = CGSize(
+            width: trashImage.size.width + sortImage.size.width + spacing * 2 + dividerWidth + sidePadding * 2,
+            height: imageHeight
+        )
+
+        let renderer = UIGraphicsImageRenderer(size: canvasSize)
+        let image = renderer.image { context in
+            let dividerRect = CGRect(
+                x: sidePadding + trashImage.size.width + spacing,
+                y: 1,
+                width: dividerWidth,
+                height: canvasSize.height - 2
+            )
+            UIColor.white.withAlphaComponent(0.32).setFill()
+            context.fill(dividerRect)
+
+            let trashOrigin = CGPoint(
+                x: sidePadding,
+                y: (canvasSize.height - trashImage.size.height) / 2
+            )
+            let sortOrigin = CGPoint(
+                x: dividerRect.maxX + spacing,
+                y: (canvasSize.height - sortImage.size.height) / 2
+            )
+
+            trashImage.draw(at: trashOrigin)
+            sortImage.draw(at: sortOrigin)
+        }
+
+        return image.withRenderingMode(.alwaysTemplate)
+    }
+
     private func setFloatingMenu(expanded: Bool, animated: Bool) {
         isFloatingMenuExpanded = expanded
         let changes = {
@@ -689,6 +984,10 @@ final class ViewController: UIViewController {
             return UIColor(red: 0.88, green: 0.74, blue: 0.22, alpha: 0.96)
         }
 
+        if kind == .password {
+            return UIColor(red: 0.38, green: 0.62, blue: 0.96, alpha: 0.96)
+        }
+
         return .secondaryLabel
     }
 
@@ -774,7 +1073,7 @@ final class ViewController: UIViewController {
         }
     }
 
-    private func updateNotesTitle() {
+    private func updateNotesTitle(animatedActions: Bool = false) {
         if isCompletedFilterSelected {
             notesTitleLabel.text = "Выполнено"
         } else if let selectedFilter {
@@ -783,24 +1082,246 @@ final class ViewController: UIViewController {
             notesTitleLabel.text = "Все записи"
         }
 
-        let hasSelection = !pendingDeleteEntryIDs.isEmpty
-        clearCompletedButton.isHidden = !isCompletedFilterSelected || hasSelection
-        selectionActionsStackView.isHidden = !isSelectionModeActive
         selectionMenuButton.menu = makeSelectionMenu()
+        setSelectionActionsVisible(isSelectionModeActive, animated: animatedActions)
+        updateBrowsingActionsLayout(animated: animatedActions)
+    }
+
+    private func setSelectionActionsVisible(_ visible: Bool, animated: Bool) {
+        let currentlyVisible = !selectionActionsStackView.isHidden && selectionActionsStackView.alpha > 0.01
+        guard visible != currentlyVisible else {
+            if visible {
+                view.bringSubviewToFront(selectionActionsStackView)
+            }
+            return
+        }
+
+        let shouldAnimate = animated || view.window != nil
+        if visible {
+            selectionActionsStackView.isHidden = false
+            view.bringSubviewToFront(selectionActionsStackView)
+            view.layoutIfNeeded()
+            let sourceTransform = selectionActionsTransformFromSortButton(scale: 0.58)
+            selectionActionsStackView.alpha = 0
+            selectionActionsStackView.transform = sourceTransform
+
+            guard shouldAnimate else {
+                selectionActionsStackView.alpha = 1
+                selectionActionsStackView.transform = .identity
+                return
+            }
+
+            UIView.animate(
+                withDuration: 0.38,
+                delay: 0,
+                options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseInOut]
+            ) {
+                self.selectionActionsStackView.alpha = 1
+                self.selectionActionsStackView.transform = .identity
+            }
+        } else {
+            let sourceTransform = selectionActionsTransformFromSortButton(scale: 0.58)
+            guard shouldAnimate else {
+                selectionActionsStackView.alpha = 0
+                selectionActionsStackView.transform = sourceTransform
+                selectionActionsStackView.isHidden = true
+                return
+            }
+
+            UIView.animate(
+                withDuration: 0.28,
+                delay: 0,
+                options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseInOut]
+            ) {
+                self.selectionActionsStackView.alpha = 0
+                self.selectionActionsStackView.transform = sourceTransform
+            } completion: { _ in
+                if !self.isSelectionModeActive {
+                    self.selectionActionsStackView.isHidden = true
+                    self.selectionActionsStackView.transform = sourceTransform
+                }
+            }
+        }
+    }
+
+    private func selectionActionsTransformFromSortButton(scale: CGFloat) -> CGAffineTransform {
+        view.layoutIfNeeded()
+        selectionActionsStackView.layoutIfNeeded()
+        let sortCenter = sortButton.convert(
+            CGPoint(x: sortButton.bounds.midX, y: sortButton.bounds.midY),
+            to: view
+        )
+        let actionsCenter = selectionActionsStackView.convert(
+            CGPoint(x: selectionActionsStackView.bounds.midX, y: selectionActionsStackView.bounds.midY),
+            to: view
+        )
+        return CGAffineTransform(
+            a: scale,
+            b: 0,
+            c: 0,
+            d: scale,
+            tx: sortCenter.x - actionsCenter.x,
+            ty: sortCenter.y - actionsCenter.y
+        )
+    }
+
+    private func updateBrowsingActionsLayout(animated: Bool) {
+        let hasSelection = !pendingDeleteEntryIDs.isEmpty
+        let shouldShowCompletedActionsLayout = isCompletedFilterSelected && !hasSelection
+
+        browsingActionsStackView.isHidden = hasSelection
+        if !browsingActionsStackView.isHidden {
+            view.bringSubviewToFront(browsingActionsStackView)
+        }
+
+        sortButton.menu = makeSortMenu()
+        let applyConfiguration = {
+            self.sortButton.configuration = self.makeSortButtonConfiguration(isCompletedActions: self.isCompletedFilterSelected)
+        }
+
+        if animated {
+            UIView.transition(
+                with: sortButton,
+                duration: 0.22,
+                options: [.transitionCrossDissolve, .beginFromCurrentState]
+            ) {
+                applyConfiguration()
+            }
+        } else {
+            applyConfiguration()
+        }
+
+        notesTitleTrailingToBrowsingConstraint?.isActive = !shouldShowCompletedActionsLayout
+        browsingActionsCenterYConstraint?.isActive = !shouldShowCompletedActionsLayout
+        browsingActionsTopConstraint?.isActive = shouldShowCompletedActionsLayout
+        browsingActionsLeadingConstraint?.isActive = shouldShowCompletedActionsLayout
+        browsingActionsTrailingConstraint?.isActive = !shouldShowCompletedActionsLayout
+        tableTopConstraint?.constant = shouldShowCompletedActionsLayout ? 30 : 8
+
+        let needsLayoutAnimation = animated && isShowingCompletedActionsLayout != shouldShowCompletedActionsLayout
+        isShowingCompletedActionsLayout = shouldShowCompletedActionsLayout
+
+        if needsLayoutAnimation {
+            UIView.animate(
+                withDuration: 0.34,
+                delay: 0,
+                usingSpringWithDamping: 0.88,
+                initialSpringVelocity: 0.08,
+                options: [.beginFromCurrentState, .curveEaseInOut]
+            ) {
+                self.view.layoutIfNeeded()
+            }
+        } else {
+            view.layoutIfNeeded()
+        }
+    }
+
+    private func animateEntriesTransitionForFilterChange() {
+        UIView.transition(
+            with: tableView,
+            duration: 0.26,
+            options: [.transitionCrossDissolve, .allowAnimatedContent, .beginFromCurrentState]
+        ) {
+            self.tableView.reloadData()
+            self.tableView.layoutIfNeeded()
+        }
+
+        let visibleCells = tableView.visibleCells
+        for (index, cell) in visibleCells.enumerated() {
+            cell.alpha = 0
+            cell.transform = CGAffineTransform(translationX: 0, y: 7).scaledBy(x: 0.992, y: 0.992)
+            UIView.animate(
+                withDuration: 0.46,
+                delay: Double(index) * 0.03,
+                usingSpringWithDamping: 0.9,
+                initialSpringVelocity: 0.06,
+                options: [.beginFromCurrentState, .curveEaseOut]
+            ) {
+                cell.alpha = 1
+                cell.transform = .identity
+            }
+        }
     }
 
     private func filteredEntries() -> [VoiceEntry] {
         if isCompletedFilterSelected {
-            return entries.filter(\.isCompleted)
+            return sortedEntries(entries.filter(\.isCompleted))
         }
 
         guard let selectedFilter else {
-            let activeEntries = entries.filter { !$0.isCompleted }
-            let completedEntries = entries.filter(\.isCompleted)
+            let activeEntries = sortedEntries(entries.filter { !$0.isCompleted })
+            let completedEntries = sortedEntries(entries.filter(\.isCompleted))
             return activeEntries + completedEntries
         }
 
-        return entries.filter { $0.kind == selectedFilter && !$0.isCompleted }
+        return sortedEntries(entries.filter { $0.kind == selectedFilter && !$0.isCompleted })
+    }
+
+    private func makeSortMenu() -> UIMenu {
+        let byCreated = UIAction(
+            title: "По добавлению",
+            state: currentSortMode == .createdAscending ? .on : .off
+        ) { [weak self] _ in
+            self?.applySortMode(.createdAscending)
+        }
+
+        let byDeadline = UIAction(
+            title: "По сроку",
+            state: currentSortMode == .deadlineAscending ? .on : .off
+        ) { [weak self] _ in
+            self?.applySortMode(.deadlineAscending)
+        }
+
+        var children: [UIMenuElement] = [byCreated, byDeadline]
+        if isCompletedFilterSelected {
+            children.append(
+                UIAction(title: "Очистить", attributes: .destructive) { [weak self] _ in
+                    self?.handleClearCompletedTap()
+                }
+            )
+        }
+
+        return UIMenu(title: "Сортировать", children: children)
+    }
+
+    private func applySortMode(_ mode: EntrySortMode) {
+        currentSortMode = mode
+        sortButton.menu = makeSortMenu()
+        tableView.reloadData()
+        updateEmptyState()
+    }
+
+    private func sortedEntries(_ entries: [VoiceEntry]) -> [VoiceEntry] {
+        switch currentSortMode {
+        case .natural:
+            return entries
+        case .createdAscending:
+            return entries.sorted {
+                if $0.createdAt == $1.createdAt {
+                    return $0.id.uuidString < $1.id.uuidString
+                }
+                return $0.createdAt > $1.createdAt
+            }
+        case .deadlineAscending:
+            return entries.sorted { lhs, rhs in
+                switch (lhs.deadline, rhs.deadline) {
+                case let (left?, right?):
+                    if left == right {
+                        return lhs.createdAt < rhs.createdAt
+                    }
+                    return left < right
+                case (_?, nil):
+                    return true
+                case (nil, _?):
+                    return false
+                case (nil, nil):
+                    if lhs.createdAt == rhs.createdAt {
+                        return lhs.id.uuidString < rhs.id.uuidString
+                    }
+                    return lhs.createdAt < rhs.createdAt
+                }
+            }
+        }
     }
 
     private func updateEntry(_ updatedEntry: VoiceEntry) {
@@ -947,17 +1468,28 @@ final class ViewController: UIViewController {
     @objc
     private func handleAddTextButtonTap() {
         let isReminderFlow = selectedFilter == .reminder
+        let isPasswordFlow = selectedFilter == .password
         let alert = UIAlertController(
-            title: isReminderFlow ? "Новое напоминание" : "Новая запись",
-            message: isReminderFlow ? "Введите текст напоминания." : "Введите текст, а приложение само определит тип записи.",
+            title: isReminderFlow ? "Новое напоминание" : (isPasswordFlow ? "Новый пароль" : "Новая запись"),
+            message: isReminderFlow
+                ? "Введите текст напоминания."
+                : (isPasswordFlow ? "Введите пароль или данные для входа." : "Введите текст, а приложение само определит тип записи."),
             preferredStyle: .alert
         )
         alert.addTextField { textField in
             textField.placeholder = isReminderFlow
                 ? "Например: поставить чайник"
-                : "Например: купить молоко завтра утром"
+                : (isPasswordFlow ? "Введите пароль от:" : "Например: купить молоко завтра утром")
             textField.autocapitalizationType = .sentences
             textField.clearButtonMode = .whileEditing
+        }
+        if isPasswordFlow {
+            alert.addTextField { textField in
+                textField.placeholder = "Введите пароль"
+                textField.autocapitalizationType = .none
+                textField.autocorrectionType = .no
+                textField.clearButtonMode = .whileEditing
+            }
         }
 
         let saveAction = UIAlertAction(title: "Сохранить", style: .default) { [weak self, weak alert] _ in
@@ -965,7 +1497,13 @@ final class ViewController: UIViewController {
                 return
             }
 
-            self.saveTextEntry(text)
+            if isPasswordFlow {
+                let service = text
+                let password = alert?.textFields?.dropFirst().first?.text ?? ""
+                self.savePasswordEntry(service: service, password: password)
+            } else {
+                self.saveTextEntry(text)
+            }
         }
 
         alert.addAction(saveAction)
@@ -993,9 +1531,9 @@ final class ViewController: UIViewController {
             isCompletedFilterSelected = false
         }
         updateFilterButtons()
-        updateNotesTitle()
+        updateNotesTitle(animatedActions: true)
         updateEmptyState()
-        tableView.reloadData()
+        animateEntriesTransitionForFilterChange()
         prepareFeedbackGenerators()
     }
 
@@ -1015,14 +1553,17 @@ final class ViewController: UIViewController {
             completedIDs.forEach { self.reminderScheduler.removeNotification(for: $0) }
             self.tableView.reloadData()
             self.updateEmptyState()
-            self.rigidImpactFeedback.impactOccurred()
-            self.prepareFeedbackGenerators()
+            self.presentDeletionCelebration(
+                title: "Выполненные записи",
+                subtitle: "Очистка"
+            )
         })
         present(alert, animated: true)
     }
 
     @objc
     private func handleSelectionDeleteTap() {
+        resetSelectionActionButtonsVisualState()
         presentDeleteSelectionConfirmation()
     }
 
@@ -1031,6 +1572,8 @@ final class ViewController: UIViewController {
             return nil
         }
 
+        let selectedEntries = filteredEntries().filter { pendingDeleteEntryIDs.contains($0.id) }
+        let canCompleteSelection = !selectedEntries.isEmpty && selectedEntries.contains { !$0.isCompleted }
         let kindActions = VoiceEntryKind.allCases.map { kind in
             UIAction(title: kind.title) { [weak self] _ in
                 self?.applySelectionKind(kind)
@@ -1038,11 +1581,15 @@ final class ViewController: UIViewController {
         }
 
         let changeKindMenu = UIMenu(title: "Изменить тип", options: .displayInline, children: kindActions)
-        let completeAction = UIAction(title: "Готово") { [weak self] _ in
-            self?.completeSelectedEntries()
+        var children: [UIMenuElement] = [changeKindMenu]
+        if canCompleteSelection {
+            let completeAction = UIAction(title: "Готово") { [weak self] _ in
+                self?.completeSelectedEntries()
+            }
+            children.append(completeAction)
         }
 
-        return UIMenu(children: [changeKindMenu, completeAction])
+        return UIMenu(children: children)
     }
 
     private func presentCompletionCelebration() {
@@ -1204,6 +1751,182 @@ final class ViewController: UIViewController {
         }
     }
 
+    private func presentDeletionCelebration(
+        title: String,
+        subtitle: String? = nil,
+        sourceSnapshot: UIView? = nil,
+        sourceFrame: CGRect? = nil
+    ) {
+        let container = UIView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.isUserInteractionEnabled = false
+        container.alpha = 0
+        view.addSubview(container)
+
+        NSLayoutConstraint.activate([
+            container.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            container.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -24),
+            container.widthAnchor.constraint(equalToConstant: 180),
+            container.heightAnchor.constraint(equalToConstant: 180)
+        ])
+
+        let blobView = UIVisualEffectView()
+        blobView.translatesAutoresizingMaskIntoConstraints = false
+        blobView.clipsToBounds = true
+        blobView.layer.cornerCurve = .continuous
+        blobView.layer.cornerRadius = 43
+        blobView.transform = CGAffineTransform(scaleX: 0.82, y: 0.82)
+        if #available(iOS 26.0, *) {
+            let glassEffect = UIGlassEffect(style: .clear)
+            glassEffect.tintColor = UIColor.white.withAlphaComponent(0.05)
+            blobView.effect = glassEffect
+        } else {
+            blobView.effect = UIBlurEffect(style: .systemUltraThinMaterialDark)
+            blobView.contentView.backgroundColor = UIColor.white.withAlphaComponent(0.03)
+            blobView.layer.borderWidth = 0.8
+            blobView.layer.borderColor = UIColor.white.withAlphaComponent(0.1).cgColor
+        }
+        container.addSubview(blobView)
+
+        let blobWidthConstraint = blobView.widthAnchor.constraint(equalToConstant: 86)
+        let blobHeightConstraint = blobView.heightAnchor.constraint(equalToConstant: 86)
+
+        let trashIcon = UIView()
+        trashIcon.translatesAutoresizingMaskIntoConstraints = false
+        trashIcon.alpha = 0
+        trashIcon.transform = CGAffineTransform(scaleX: 0.78, y: 0.78)
+        blobView.contentView.addSubview(trashIcon)
+
+        let binBody = UIView()
+        binBody.translatesAutoresizingMaskIntoConstraints = false
+        binBody.layer.cornerCurve = .continuous
+        binBody.layer.cornerRadius = 7
+        binBody.layer.borderWidth = 2.4
+        binBody.layer.borderColor = UIColor.white.withAlphaComponent(0.98).cgColor
+        trashIcon.addSubview(binBody)
+
+        let binRim = UIView()
+        binRim.translatesAutoresizingMaskIntoConstraints = false
+        binRim.backgroundColor = .white
+        binRim.layer.cornerRadius = 1.5
+        trashIcon.addSubview(binRim)
+
+        let lidView = UIView()
+        lidView.translatesAutoresizingMaskIntoConstraints = false
+        lidView.backgroundColor = .white
+        lidView.layer.cornerRadius = 2
+        trashIcon.addSubview(lidView)
+
+        let lidHandle = UIView()
+        lidHandle.translatesAutoresizingMaskIntoConstraints = false
+        lidHandle.backgroundColor = .white
+        lidHandle.layer.cornerRadius = 1
+        lidView.addSubview(lidHandle)
+
+        let binLineOne = UIView()
+        binLineOne.translatesAutoresizingMaskIntoConstraints = false
+        binLineOne.backgroundColor = UIColor.white.withAlphaComponent(0.92)
+        binLineOne.layer.cornerRadius = 1
+        binBody.addSubview(binLineOne)
+
+        let binLineTwo = UIView()
+        binLineTwo.translatesAutoresizingMaskIntoConstraints = false
+        binLineTwo.backgroundColor = UIColor.white.withAlphaComponent(0.92)
+        binLineTwo.layer.cornerRadius = 1
+        binBody.addSubview(binLineTwo)
+
+        NSLayoutConstraint.activate([
+            blobView.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            blobView.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            blobWidthConstraint,
+            blobHeightConstraint,
+
+            trashIcon.centerXAnchor.constraint(equalTo: blobView.contentView.centerXAnchor),
+            trashIcon.centerYAnchor.constraint(equalTo: blobView.contentView.centerYAnchor),
+            trashIcon.widthAnchor.constraint(equalToConstant: 52),
+            trashIcon.heightAnchor.constraint(equalToConstant: 56),
+
+            binBody.centerXAnchor.constraint(equalTo: trashIcon.centerXAnchor),
+            binBody.bottomAnchor.constraint(equalTo: trashIcon.bottomAnchor, constant: -3),
+            binBody.widthAnchor.constraint(equalToConstant: 26),
+            binBody.heightAnchor.constraint(equalToConstant: 26),
+
+            binRim.centerXAnchor.constraint(equalTo: binBody.centerXAnchor),
+            binRim.bottomAnchor.constraint(equalTo: binBody.topAnchor, constant: 3),
+            binRim.widthAnchor.constraint(equalToConstant: 32),
+            binRim.heightAnchor.constraint(equalToConstant: 3),
+
+            lidView.centerXAnchor.constraint(equalTo: binBody.centerXAnchor),
+            lidView.bottomAnchor.constraint(equalTo: binRim.topAnchor, constant: 1),
+            lidView.widthAnchor.constraint(equalToConstant: 28),
+            lidView.heightAnchor.constraint(equalToConstant: 4),
+
+            lidHandle.centerXAnchor.constraint(equalTo: lidView.centerXAnchor),
+            lidHandle.bottomAnchor.constraint(equalTo: lidView.topAnchor, constant: 1),
+            lidHandle.widthAnchor.constraint(equalToConstant: 8),
+            lidHandle.heightAnchor.constraint(equalToConstant: 2),
+
+            binLineOne.centerXAnchor.constraint(equalTo: binBody.centerXAnchor, constant: -4.5),
+            binLineOne.centerYAnchor.constraint(equalTo: binBody.centerYAnchor),
+            binLineOne.widthAnchor.constraint(equalToConstant: 2),
+            binLineOne.heightAnchor.constraint(equalToConstant: 12),
+
+            binLineTwo.centerXAnchor.constraint(equalTo: binBody.centerXAnchor, constant: 4.5),
+            binLineTwo.centerYAnchor.constraint(equalTo: binBody.centerYAnchor),
+            binLineTwo.widthAnchor.constraint(equalToConstant: 2),
+            binLineTwo.heightAnchor.constraint(equalToConstant: 12)
+        ])
+
+        AudioServicesPlaySystemSound(1104)
+        rigidImpactFeedback.impactOccurred()
+        prepareFeedbackGenerators()
+
+        UIView.animate(
+            withDuration: 0.34,
+            delay: 0,
+            usingSpringWithDamping: 0.88,
+            initialSpringVelocity: 0.06,
+            options: [.beginFromCurrentState, .curveEaseOut]
+        ) {
+            container.alpha = 1
+            blobView.transform = .identity
+            trashIcon.alpha = 1
+            trashIcon.transform = .identity
+            container.layoutIfNeeded()
+        }
+
+        lidView.layer.anchorPoint = CGPoint(x: 0.5, y: 1.0)
+        lidView.layer.position = CGPoint(x: 26, y: 22)
+        lidView.transform = CGAffineTransform(rotationAngle: -0.5)
+
+        UIView.animateKeyframes(
+            withDuration: 0.58,
+            delay: 0.18,
+            options: [.beginFromCurrentState, .calculationModeCubic]
+        ) {
+            UIView.addKeyframe(withRelativeStartTime: 0, relativeDuration: 0.22) {
+                lidView.transform = CGAffineTransform(rotationAngle: -0.62)
+            }
+            UIView.addKeyframe(withRelativeStartTime: 0.58, relativeDuration: 0.22) {
+                lidView.transform = CGAffineTransform(rotationAngle: 0.08)
+            }
+            UIView.addKeyframe(withRelativeStartTime: 0.8, relativeDuration: 0.2) {
+                lidView.transform = .identity
+            }
+        }
+
+        UIView.animate(
+            withDuration: 0.24,
+            delay: 0.84,
+            options: [.beginFromCurrentState, .curveEaseIn]
+        ) {
+            container.alpha = 0
+            blobView.transform = CGAffineTransform(scaleX: 0.96, y: 0.96).translatedBy(x: 0, y: -5)
+        } completion: { _ in
+            container.removeFromSuperview()
+        }
+    }
+
     private func applySelectionKind(_ kind: VoiceEntryKind) {
         guard !pendingDeleteEntryIDs.isEmpty else {
             return
@@ -1348,6 +2071,18 @@ final class ViewController: UIViewController {
         saveTextEntry(currentTranscript)
     }
 
+    private func savePasswordEntry(service: String, password: String) {
+        let trimmedService = service.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPassword = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedService.isEmpty, !trimmedPassword.isEmpty else {
+            statusLabel.text = "Введите, от чего пароль, и сам пароль."
+            return
+        }
+
+        let formattedPasswordEntry = "\(trimmedService)\n\(trimmedPassword)"
+        insertEntry(text: formattedPasswordEntry, kind: .password, deadline: nil)
+    }
+
     private func saveTextEntry(_ text: String) {
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedText.isEmpty else {
@@ -1357,7 +2092,14 @@ final class ViewController: UIViewController {
         }
 
         let correctedText = autocorrectText(trimmedText)
-        let kind = selectedFilter == .reminder ? .reminder : classify(text: correctedText)
+        let kind: VoiceEntryKind
+        if selectedFilter == .reminder {
+            kind = .reminder
+        } else if selectedFilter == .password {
+            kind = .password
+        } else {
+            kind = classify(text: correctedText)
+        }
         let deadlineController = TaskDeadlineViewController(
             taskText: correctedText,
             promptTitle: kind == .reminder ? "Когда напомнить" : "Выполнить до",
@@ -1817,7 +2559,12 @@ final class ViewController: UIViewController {
             return
         }
 
+        let selectedEntries = entries.filter { entryIDsToMove.contains($0.id) }
+
         if targetButton.tag == completedFilterTag {
+            guard selectedEntries.contains(where: { !$0.isCompleted }) else {
+                return
+            }
             for index in entries.indices where entryIDsToMove.contains(entries[index].id) {
                 entries[index].isCompleted = true
                 reminderScheduler.updateNotification(for: entries[index])
@@ -2086,18 +2833,36 @@ final class ViewController: UIViewController {
 
         let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Отмена", style: .cancel) { _ in
+            self.resetSelectionActionButtonsVisualState()
             self.clearPendingDeleteSelection()
         })
         alert.addAction(UIAlertAction(title: "Да", style: .destructive) { _ in
+            self.resetSelectionActionButtonsVisualState()
             self.entries.removeAll { self.pendingDeleteEntryIDs.contains($0.id) }
             self.store.save(self.entries)
             self.clearPendingDeleteSelection()
             self.tableView.reloadData()
             self.updateEmptyState()
-            self.rigidImpactFeedback.impactOccurred()
-            self.prepareFeedbackGenerators()
+            self.presentDeletionCelebration(
+                title: count == 1 ? "Запись" : "\(count) записей",
+                subtitle: "Удаление"
+            )
         })
         present(alert, animated: true)
+    }
+
+    private func resetSelectionActionButtonsVisualState() {
+        selectionDeleteButton.isHighlighted = false
+        selectionDeleteButton.isSelected = false
+        selectionMenuButton.isHighlighted = false
+        selectionMenuButton.isSelected = false
+        selectionDeleteTitleLabel.text = "Удалить"
+        selectionDeleteTitleLabel.alpha = 1
+        selectionDeleteGlassView.alpha = 1
+        selectionMenuButton.configuration = makeSelectionMenuConfiguration()
+        selectionMenuButton.menu = makeSelectionMenu()
+        selectionDeleteButton.layoutIfNeeded()
+        selectionMenuButton.layoutIfNeeded()
     }
 
     private func clearPendingDeleteSelection() {
@@ -2131,11 +2896,11 @@ final class ViewController: UIViewController {
 
             if #available(iOS 26.0, *) {
                 let glassEffect = UIGlassEffect(style: .clear)
-                glassEffect.tintColor = UIColor.white.withAlphaComponent(0.075)
+                glassEffect.tintColor = UIColor.white.withAlphaComponent(0.11)
                 effectView.effect = glassEffect
-                effectView.layer.borderWidth = 0.65
-                effectView.layer.borderColor = UIColor.white.withAlphaComponent(0.075).cgColor
-                effectView.contentView.backgroundColor = UIColor.white.withAlphaComponent(0.028)
+                effectView.layer.borderWidth = 0.85
+                effectView.layer.borderColor = UIColor.white.withAlphaComponent(0.11).cgColor
+                effectView.contentView.backgroundColor = UIColor.white.withAlphaComponent(0.012)
             } else {
                 effectView.effect = UIBlurEffect(style: .systemUltraThinMaterialDark)
                 effectView.layer.borderWidth = 0.65
@@ -2201,9 +2966,18 @@ final class ViewController: UIViewController {
         let glowTag = 9984
         if let existingGlow = cell.contentView.viewWithTag(glowTag) {
             guard active else {
-                existingGlow.layer.removeAllAnimations()
-                existingGlow.layer.sublayers?.forEach { $0.removeAllAnimations() }
-                existingGlow.removeFromSuperview()
+                UIView.animate(
+                    withDuration: 0.24,
+                    delay: 0,
+                    options: [.beginFromCurrentState, .curveEaseInOut]
+                ) {
+                    existingGlow.alpha = 0
+                    existingGlow.transform = CGAffineTransform(scaleX: 0.96, y: 0.96)
+                } completion: { _ in
+                    existingGlow.layer.removeAllAnimations()
+                    existingGlow.layer.sublayers?.forEach { $0.removeAllAnimations() }
+                    existingGlow.removeFromSuperview()
+                }
                 return
             }
             return
@@ -2218,50 +2992,42 @@ final class ViewController: UIViewController {
         glowView.translatesAutoresizingMaskIntoConstraints = false
         glowView.isUserInteractionEnabled = false
         glowView.backgroundColor = .clear
+        glowView.clipsToBounds = true
         glowView.layer.cornerRadius = 24
         glowView.layer.cornerCurve = .continuous
-        glowView.clipsToBounds = true
+        glowView.alpha = 0
+        glowView.transform = CGAffineTransform(scaleX: 0.985, y: 0.985)
 
-        let blobLayer = CAGradientLayer()
-        blobLayer.type = .radial
-        blobLayer.colors = [
-            UIColor.systemTeal.withAlphaComponent(0.24).cgColor,
-            UIColor.systemBlue.withAlphaComponent(0.12).cgColor,
+        let primaryBlobLayer = CAGradientLayer()
+        primaryBlobLayer.type = .radial
+        primaryBlobLayer.colors = [
+            UIColor.systemTeal.withAlphaComponent(0.46).cgColor,
+            UIColor.systemBlue.withAlphaComponent(0.3).cgColor,
             UIColor.clear.cgColor
         ]
-        blobLayer.locations = [0, 0.45, 1]
-        blobLayer.startPoint = CGPoint(x: 0.5, y: 0.5)
-        blobLayer.endPoint = CGPoint(x: 1, y: 1)
-        blobLayer.opacity = 0.95
+        primaryBlobLayer.locations = [0, 0.45, 1]
+        primaryBlobLayer.startPoint = CGPoint(x: 0.5, y: 0.5)
+        primaryBlobLayer.endPoint = CGPoint(x: 1, y: 1)
+        primaryBlobLayer.opacity = 1.0
+        primaryBlobLayer.compositingFilter = "screenBlendMode"
 
         let secondaryBlobLayer = CAGradientLayer()
         secondaryBlobLayer.type = .radial
         secondaryBlobLayer.colors = [
-            UIColor.white.withAlphaComponent(0.14).cgColor,
-            UIColor.systemTeal.withAlphaComponent(0.08).cgColor,
+            UIColor.systemGreen.withAlphaComponent(0.42).cgColor,
+            UIColor.systemMint.withAlphaComponent(0.28).cgColor,
             UIColor.clear.cgColor
         ]
-        secondaryBlobLayer.locations = [0, 0.38, 1]
+        secondaryBlobLayer.locations = [0, 0.4, 1]
         secondaryBlobLayer.startPoint = CGPoint(x: 0.5, y: 0.5)
         secondaryBlobLayer.endPoint = CGPoint(x: 1, y: 1)
-        secondaryBlobLayer.opacity = 0.72
+        secondaryBlobLayer.opacity = 0.92
+        secondaryBlobLayer.compositingFilter = "screenBlendMode"
 
-        let softEdge = CAGradientLayer()
-        softEdge.type = .axial
-        softEdge.startPoint = CGPoint(x: 0, y: 0.5)
-        softEdge.endPoint = CGPoint(x: 1, y: 0.5)
-        softEdge.colors = [
-            UIColor.clear.cgColor,
-            UIColor.white.withAlphaComponent(0.035).cgColor,
-            UIColor.clear.cgColor
-        ]
-        softEdge.locations = [0, 0.5, 1]
-
-        glowView.layer.addSublayer(blobLayer)
+        glowView.layer.addSublayer(primaryBlobLayer)
         glowView.layer.addSublayer(secondaryBlobLayer)
-        glowView.layer.addSublayer(softEdge)
 
-        cell.contentView.insertSubview(glowView, aboveSubview: cell.contentView.subviews.first ?? cell.contentView)
+        cell.contentView.insertSubview(glowView, at: 0)
         NSLayoutConstraint.activate([
             glowView.topAnchor.constraint(equalTo: cell.contentView.topAnchor),
             glowView.bottomAnchor.constraint(equalTo: cell.contentView.bottomAnchor),
@@ -2269,172 +3035,186 @@ final class ViewController: UIViewController {
             glowView.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor)
         ])
         glowView.layoutIfNeeded()
-        let blobWidth = glowView.bounds.width * 1.08
-        let blobHeight = glowView.bounds.height * 1.95
-        blobLayer.frame = CGRect(
-            x: glowView.bounds.midX - (blobWidth / 2),
-            y: glowView.bounds.midY - (blobHeight / 2),
-            width: blobWidth,
-            height: blobHeight
+
+        let primaryBlobWidth = glowView.bounds.width * CGFloat.random(in: 0.82...1.12)
+        let primaryBlobHeight = glowView.bounds.height * CGFloat.random(in: 1.42...1.92)
+        let secondaryBlobWidth = glowView.bounds.width * CGFloat.random(in: 0.68...1.02)
+        let secondaryBlobHeight = glowView.bounds.height * CGFloat.random(in: 1.18...1.72)
+        primaryBlobLayer.frame = CGRect(
+            x: glowView.bounds.midX - (primaryBlobWidth / 2),
+            y: glowView.bounds.midY - (primaryBlobHeight / 2),
+            width: primaryBlobWidth,
+            height: primaryBlobHeight
         )
         secondaryBlobLayer.frame = CGRect(
-            x: glowView.bounds.midX - (blobWidth * 0.38),
-            y: glowView.bounds.midY - (blobHeight * 0.3),
-            width: blobWidth * 0.76,
-            height: blobHeight * 0.72
+            x: glowView.bounds.midX - (secondaryBlobWidth / 2),
+            y: glowView.bounds.midY - (secondaryBlobHeight / 2),
+            width: secondaryBlobWidth,
+            height: secondaryBlobHeight
         )
-        softEdge.frame = glowView.bounds
-
-        let orbitCenter = CGPoint(x: glowView.bounds.midX, y: glowView.bounds.midY)
-        let orbitSteps = 24
-        let primaryOrbitValues: [NSValue] = (0...orbitSteps).map { step in
-            let progress = CGFloat(step) / CGFloat(orbitSteps)
-            let angle = progress * .pi * 2
-            let radiusModulation = 0.35 + (0.65 * (sin(angle * 2) + 1) / 2)
-            let radiusX = glowView.bounds.width * 0.34 * radiusModulation
-            let radiusY = glowView.bounds.height * 0.34 * radiusModulation
-            let point = CGPoint(
-                x: orbitCenter.x + cos(angle) * radiusX,
-                y: orbitCenter.y + sin(angle) * radiusY
+        let width = glowView.bounds.width
+        let height = glowView.bounds.height
+        func randomPoint(in side: CGFloat) -> CGPoint {
+            let xRange: ClosedRange<CGFloat> = side < 0.5
+                ? width * 0.08...width * 0.48
+                : width * 0.52...width * 0.92
+            return CGPoint(
+                x: CGFloat.random(in: xRange),
+                y: CGFloat.random(in: height * 0.16...height * 0.84)
             )
-            return NSValue(cgPoint: point)
-        }
-        let secondaryOrbitValues: [NSValue] = (0...orbitSteps).map { step in
-            let progress = CGFloat(step) / CGFloat(orbitSteps)
-            let angle = progress * .pi * 2 + .pi
-            let radiusModulation = 0.35 + (0.65 * (sin((progress * .pi * 2) * 2) + 1) / 2)
-            let radiusX = glowView.bounds.width * 0.34 * radiusModulation
-            let radiusY = glowView.bounds.height * 0.34 * radiusModulation
-            let point = CGPoint(
-                x: orbitCenter.x + cos(angle) * radiusX,
-                y: orbitCenter.y + sin(angle) * radiusY
-            )
-            return NSValue(cgPoint: point)
         }
 
-        let primaryOrbit = CAKeyframeAnimation(keyPath: "position")
-        primaryOrbit.values = primaryOrbitValues
-        primaryOrbit.keyTimes = (0...orbitSteps).map { NSNumber(value: Double($0) / Double(orbitSteps)) }
-        primaryOrbit.duration = 5.8
-        primaryOrbit.repeatCount = .infinity
-        primaryOrbit.calculationMode = .cubicPaced
-        primaryOrbit.rotationMode = .rotateAuto
+        func moveBlob(_ layer: CAGradientLayer, to target: CGPoint, duration: CFTimeInterval, key: String) {
+            let animation = CABasicAnimation(keyPath: "position")
+            animation.fromValue = layer.presentation()?.position ?? layer.position
+            animation.toValue = target
+            animation.duration = duration
+            animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            layer.position = target
+            layer.add(animation, forKey: key)
+        }
 
-        let secondaryOrbit = CAKeyframeAnimation(keyPath: "position")
-        secondaryOrbit.values = secondaryOrbitValues
-        secondaryOrbit.keyTimes = (0...orbitSteps).map { NSNumber(value: Double($0) / Double(orbitSteps)) }
-        secondaryOrbit.duration = 5.8
-        secondaryOrbit.repeatCount = .infinity
-        secondaryOrbit.calculationMode = .cubicPaced
-        secondaryOrbit.rotationMode = .rotateAuto
+        func scheduleRandomPath(for layer: CAGradientLayer, side: CGFloat, key: String) {
+            guard layer.superlayer != nil else {
+                return
+            }
 
-        let blobScale = CABasicAnimation(keyPath: "transform.scale")
-        blobScale.fromValue = 0.92
-        blobScale.toValue = 1.08
-        blobScale.duration = 2.3
-        blobScale.autoreverses = true
-        blobScale.repeatCount = .infinity
-        blobScale.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            let target = randomPoint(in: side)
+            let duration = CFTimeInterval.random(in: 2.2...4.4)
+            moveBlob(layer, to: target, duration: duration, key: key)
 
-        let blobOpacity = CABasicAnimation(keyPath: "opacity")
-        blobOpacity.fromValue = 0.72
-        blobOpacity.toValue = 0.96
-        blobOpacity.duration = 1.9
-        blobOpacity.autoreverses = true
-        blobOpacity.repeatCount = .infinity
-        blobOpacity.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            DispatchQueue.main.asyncAfter(deadline: .now() + duration * 0.92) {
+                scheduleRandomPath(for: layer, side: side, key: key)
+            }
+        }
 
-        let secondaryBlobScale = CABasicAnimation(keyPath: "transform.scale")
-        secondaryBlobScale.fromValue = 0.94
-        secondaryBlobScale.toValue = 1.06
-        secondaryBlobScale.duration = 2.6
-        secondaryBlobScale.autoreverses = true
-        secondaryBlobScale.repeatCount = .infinity
-        secondaryBlobScale.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        let primaryScale = CABasicAnimation(keyPath: "transform.scale")
+        primaryScale.fromValue = CGFloat.random(in: 0.86...0.98)
+        primaryScale.toValue = CGFloat.random(in: 1.06...1.18)
+        primaryScale.duration = CFTimeInterval.random(in: 1.5...3.4)
+        primaryScale.autoreverses = true
+        primaryScale.repeatCount = .infinity
+        primaryScale.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
 
-        let primaryColorAnimation = CAKeyframeAnimation(keyPath: "colors")
-        primaryColorAnimation.values = [
+        let secondaryScale = CABasicAnimation(keyPath: "transform.scale")
+        secondaryScale.fromValue = CGFloat.random(in: 0.86...0.98)
+        secondaryScale.toValue = CGFloat.random(in: 1.06...1.2)
+        secondaryScale.duration = CFTimeInterval.random(in: 1.6...3.6)
+        secondaryScale.autoreverses = true
+        secondaryScale.repeatCount = .infinity
+        secondaryScale.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+
+        let primaryColorSets: [[CGColor]] = [
             [
-                UIColor.systemYellow.withAlphaComponent(0.22).cgColor,
-                UIColor.systemOrange.withAlphaComponent(0.1).cgColor,
+                UIColor.systemYellow.withAlphaComponent(CGFloat.random(in: 0.34...0.54)).cgColor,
+                UIColor.systemOrange.withAlphaComponent(CGFloat.random(in: 0.18...0.32)).cgColor,
                 UIColor.clear.cgColor
             ],
             [
-                UIColor.systemGreen.withAlphaComponent(0.22).cgColor,
-                UIColor.systemTeal.withAlphaComponent(0.1).cgColor,
+                UIColor.systemGreen.withAlphaComponent(CGFloat.random(in: 0.36...0.56)).cgColor,
+                UIColor.systemMint.withAlphaComponent(CGFloat.random(in: 0.2...0.34)).cgColor,
                 UIColor.clear.cgColor
             ],
             [
-                UIColor.systemRed.withAlphaComponent(0.2).cgColor,
-                UIColor.systemPink.withAlphaComponent(0.1).cgColor,
+                UIColor.systemRed.withAlphaComponent(CGFloat.random(in: 0.32...0.5)).cgColor,
+                UIColor.systemPink.withAlphaComponent(CGFloat.random(in: 0.18...0.32)).cgColor,
                 UIColor.clear.cgColor
             ],
             [
-                UIColor.systemBlue.withAlphaComponent(0.22).cgColor,
-                UIColor.systemCyan.withAlphaComponent(0.1).cgColor,
+                UIColor.systemBlue.withAlphaComponent(CGFloat.random(in: 0.36...0.55)).cgColor,
+                UIColor.systemCyan.withAlphaComponent(CGFloat.random(in: 0.2...0.36)).cgColor,
                 UIColor.clear.cgColor
             ],
             [
-                UIColor.systemPurple.withAlphaComponent(0.22).cgColor,
-                UIColor.systemIndigo.withAlphaComponent(0.1).cgColor,
-                UIColor.clear.cgColor
-            ],
-            [
-                UIColor.systemYellow.withAlphaComponent(0.22).cgColor,
-                UIColor.systemOrange.withAlphaComponent(0.1).cgColor,
+                UIColor.systemPurple.withAlphaComponent(CGFloat.random(in: 0.34...0.52)).cgColor,
+                UIColor.systemIndigo.withAlphaComponent(CGFloat.random(in: 0.18...0.34)).cgColor,
                 UIColor.clear.cgColor
             ]
         ]
-        primaryColorAnimation.keyTimes = [0, 0.2, 0.4, 0.6, 0.8, 1]
-        primaryColorAnimation.duration = 13.0
-        primaryColorAnimation.repeatCount = .infinity
-        primaryColorAnimation.calculationMode = .linear
-
-        let secondaryColorAnimation = CAKeyframeAnimation(keyPath: "colors")
-        secondaryColorAnimation.values = [
+        let secondaryColorSets: [[CGColor]] = [
             [
-                UIColor.white.withAlphaComponent(0.14).cgColor,
-                UIColor.systemYellow.withAlphaComponent(0.06).cgColor,
+                UIColor.systemBlue.withAlphaComponent(CGFloat.random(in: 0.3...0.48)).cgColor,
+                UIColor.systemCyan.withAlphaComponent(CGFloat.random(in: 0.16...0.3)).cgColor,
                 UIColor.clear.cgColor
             ],
             [
-                UIColor.white.withAlphaComponent(0.12).cgColor,
-                UIColor.systemGreen.withAlphaComponent(0.06).cgColor,
+                UIColor.systemPurple.withAlphaComponent(CGFloat.random(in: 0.3...0.5)).cgColor,
+                UIColor.systemIndigo.withAlphaComponent(CGFloat.random(in: 0.16...0.3)).cgColor,
                 UIColor.clear.cgColor
             ],
             [
-                UIColor.white.withAlphaComponent(0.13).cgColor,
-                UIColor.systemRed.withAlphaComponent(0.06).cgColor,
+                UIColor.systemYellow.withAlphaComponent(CGFloat.random(in: 0.3...0.48)).cgColor,
+                UIColor.systemOrange.withAlphaComponent(CGFloat.random(in: 0.16...0.3)).cgColor,
                 UIColor.clear.cgColor
             ],
             [
-                UIColor.white.withAlphaComponent(0.11).cgColor,
-                UIColor.systemBlue.withAlphaComponent(0.06).cgColor,
+                UIColor.systemRed.withAlphaComponent(CGFloat.random(in: 0.3...0.48)).cgColor,
+                UIColor.systemPink.withAlphaComponent(CGFloat.random(in: 0.16...0.3)).cgColor,
                 UIColor.clear.cgColor
             ],
             [
-                UIColor.white.withAlphaComponent(0.14).cgColor,
-                UIColor.systemPurple.withAlphaComponent(0.06).cgColor,
-                UIColor.clear.cgColor
-            ],
-            [
-                UIColor.white.withAlphaComponent(0.14).cgColor,
-                UIColor.systemYellow.withAlphaComponent(0.06).cgColor,
+                UIColor.systemGreen.withAlphaComponent(CGFloat.random(in: 0.34...0.52)).cgColor,
+                UIColor.systemMint.withAlphaComponent(CGFloat.random(in: 0.18...0.34)).cgColor,
                 UIColor.clear.cgColor
             ]
         ]
-        secondaryColorAnimation.keyTimes = [0, 0.2, 0.4, 0.6, 0.8, 1]
-        secondaryColorAnimation.duration = 11.5
-        secondaryColorAnimation.repeatCount = .infinity
-        secondaryColorAnimation.calculationMode = .linear
+        func animateBlobColors(_ layer: CAGradientLayer, colorSets: [[CGColor]], key: String) {
+            guard layer.superlayer != nil else {
+                return
+            }
 
-        blobLayer.add(primaryOrbit, forKey: "selectionBlobOrbit")
-        blobLayer.add(blobScale, forKey: "selectionBlobScale")
-        blobLayer.add(blobOpacity, forKey: "selectionBlobOpacity")
-        blobLayer.add(primaryColorAnimation, forKey: "selectionBlobColors")
-        secondaryBlobLayer.add(secondaryOrbit, forKey: "selectionSecondBlobOrbit")
-        secondaryBlobLayer.add(secondaryBlobScale, forKey: "selectionSecondBlobScale")
-        secondaryBlobLayer.add(secondaryColorAnimation, forKey: "selectionSecondBlobColors")
+            let nextColors = colorSets.randomElement() ?? colorSets[0]
+            let duration = CFTimeInterval.random(in: 2.8...7.0)
+            let animation = CABasicAnimation(keyPath: "colors")
+            animation.fromValue = layer.presentation()?.value(forKeyPath: "colors") ?? layer.colors
+            animation.toValue = nextColors
+            animation.duration = duration
+            animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            layer.colors = nextColors
+            layer.add(animation, forKey: key)
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + duration * 0.95) {
+                animateBlobColors(layer, colorSets: colorSets, key: key)
+            }
+        }
+
+        func animateBlobOpacity(_ layer: CAGradientLayer, key: String) {
+            guard layer.superlayer != nil else {
+                return
+            }
+
+            let nextOpacity = Float.random(in: 0.76...1.0)
+            let duration = CFTimeInterval.random(in: 1.4...4.4)
+            let animation = CABasicAnimation(keyPath: "opacity")
+            animation.fromValue = layer.presentation()?.opacity ?? layer.opacity
+            animation.toValue = nextOpacity
+            animation.duration = duration
+            animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            layer.opacity = nextOpacity
+            layer.add(animation, forKey: key)
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + duration * 0.95) {
+                animateBlobOpacity(layer, key: key)
+            }
+        }
+
+        scheduleRandomPath(for: primaryBlobLayer, side: 0, key: "selectionBlobLiveMove")
+        scheduleRandomPath(for: secondaryBlobLayer, side: 1, key: "selectionSecondBlobLiveMove")
+        animateBlobColors(primaryBlobLayer, colorSets: primaryColorSets, key: "selectionBlobLiveColors")
+        animateBlobColors(secondaryBlobLayer, colorSets: secondaryColorSets, key: "selectionSecondBlobLiveColors")
+        animateBlobOpacity(primaryBlobLayer, key: "selectionBlobLiveOpacity")
+        animateBlobOpacity(secondaryBlobLayer, key: "selectionSecondBlobLiveOpacity")
+        primaryBlobLayer.add(primaryScale, forKey: "selectionBlobScale")
+        secondaryBlobLayer.add(secondaryScale, forKey: "selectionSecondBlobScale")
+
+        UIView.animate(
+            withDuration: 0.24,
+            delay: 0,
+            options: [.beginFromCurrentState, .curveEaseOut]
+        ) {
+            glowView.alpha = 1
+            glowView.transform = .identity
+        }
     }
 
     private func applyCompletedBadge(to cell: UITableViewCell, isCompleted: Bool) {
@@ -2559,11 +3339,25 @@ final class ViewController: UIViewController {
         badge.contentView.addSubview(iconView)
         cell.contentView.addSubview(badge)
 
+        let sheenView = UIView()
+        sheenView.translatesAutoresizingMaskIntoConstraints = false
+        sheenView.isUserInteractionEnabled = false
+        sheenView.backgroundColor = UIColor.white.withAlphaComponent(0.16)
+        sheenView.layer.cornerCurve = .continuous
+        sheenView.layer.cornerRadius = 5
+        sheenView.transform = CGAffineTransform(rotationAngle: -0.35)
+        badge.contentView.addSubview(sheenView)
+
         NSLayoutConstraint.activate([
             badge.topAnchor.constraint(equalTo: cell.contentView.topAnchor, constant: 10),
             badge.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -40),
             badge.widthAnchor.constraint(equalToConstant: 24),
             badge.heightAnchor.constraint(equalToConstant: 24),
+
+            sheenView.leadingAnchor.constraint(equalTo: badge.contentView.leadingAnchor, constant: 4),
+            sheenView.topAnchor.constraint(equalTo: badge.contentView.topAnchor, constant: 3),
+            sheenView.widthAnchor.constraint(equalToConstant: 11),
+            sheenView.heightAnchor.constraint(equalToConstant: 6),
 
             iconView.centerXAnchor.constraint(equalTo: badge.contentView.centerXAnchor),
             iconView.centerYAnchor.constraint(equalTo: badge.contentView.centerYAnchor)
@@ -2581,6 +3375,33 @@ final class ViewController: UIViewController {
             badge.alpha = 1
             badge.transform = .identity
         }
+
+        let badgeBreathing = CABasicAnimation(keyPath: "transform.scale")
+        badgeBreathing.fromValue = 1.0
+        badgeBreathing.toValue = 1.06
+        badgeBreathing.duration = 1.9
+        badgeBreathing.autoreverses = true
+        badgeBreathing.repeatCount = .infinity
+        badgeBreathing.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        badge.layer.add(badgeBreathing, forKey: "selectionBadgeBreathing")
+
+        let iconPulse = CABasicAnimation(keyPath: "opacity")
+        iconPulse.fromValue = 0.88
+        iconPulse.toValue = 1.0
+        iconPulse.duration = 1.6
+        iconPulse.autoreverses = true
+        iconPulse.repeatCount = .infinity
+        iconPulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        iconView.layer.add(iconPulse, forKey: "selectionBadgeIconPulse")
+
+        let sheenPulse = CABasicAnimation(keyPath: "opacity")
+        sheenPulse.fromValue = 0.18
+        sheenPulse.toValue = 0.42
+        sheenPulse.duration = 1.5
+        sheenPulse.autoreverses = true
+        sheenPulse.repeatCount = .infinity
+        sheenPulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        sheenView.layer.add(sheenPulse, forKey: "selectionBadgeSheen")
     }
 }
 
@@ -2596,8 +3417,14 @@ extension ViewController: UITableViewDataSource {
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = tableView.dequeueReusableCell(withIdentifier: "VoiceCell", for: indexPath)
         let entry = filteredEntries()[indexPath.section]
+        cell.layer.removeAllAnimations()
+        cell.contentView.layer.removeAllAnimations()
+        cell.transform = .identity
+        cell.alpha = 1
+        cell.contentView.transform = .identity
+        cell.contentView.alpha = 1
         var content = cell.defaultContentConfiguration()
-        content.text = entry.text
+        content.text = entry.cardDisplayText
         content.textProperties.font = .preferredFont(forTextStyle: .body)
         content.textProperties.numberOfLines = 3
         content.textProperties.lineBreakMode = .byTruncatingTail
@@ -2630,13 +3457,19 @@ extension ViewController: UITableViewDelegate {
 
     private func deleteEntry(at indexPath: IndexPath, from tableView: UITableView) {
         let entry = filteredEntries()[indexPath.section]
+        let sourceSnapshot = tableView.cellForRow(at: indexPath)?.contentView.snapshotView(afterScreenUpdates: false)
+        let sourceFrame = tableView.cellForRow(at: indexPath).map { view.convert($0.contentView.bounds, from: $0.contentView) }
         entries.removeAll { $0.id == entry.id }
         store.save(entries)
         reminderScheduler.removeNotification(for: entry.id)
         tableView.deleteSections(IndexSet(integer: indexPath.section), with: .automatic)
         updateEmptyState()
-        rigidImpactFeedback.impactOccurred()
-        prepareFeedbackGenerators()
+        presentDeletionCelebration(
+            title: entry.text,
+            subtitle: entry.isCompleted ? "Выполнено" : secondaryText(for: entry),
+            sourceSnapshot: sourceSnapshot,
+            sourceFrame: sourceFrame
+        )
     }
 
     private func completeEntry(at indexPath: IndexPath, from tableView: UITableView) {
@@ -2687,6 +3520,15 @@ extension ViewController: UITableViewDelegate {
         }
     }
 
+    private func sourceViewForEntryTransition(entryID: UUID) -> UIView? {
+        let visibleEntries = filteredEntries()
+        guard let section = visibleEntries.firstIndex(where: { $0.id == entryID }) else {
+            return nil
+        }
+        let indexPath = IndexPath(row: 0, section: section)
+        return tableView.cellForRow(at: indexPath)?.contentView
+    }
+
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
 
@@ -2708,13 +3550,37 @@ extension ViewController: UITableViewDelegate {
 
         lightImpactFeedback.impactOccurred()
         prepareFeedbackGenerators()
+        detailTransitionSourceFrame = tableView.cellForRow(at: indexPath)?.superview?.convert(tableView.cellForRow(at: indexPath)?.frame ?? .zero, to: nil)
+        detailTransitionDelegate.sourceFrameProvider = { [weak self] in
+            self?.detailTransitionSourceFrame
+        }
         let detailController = EntryDetailViewController(entry: entry) { [weak self] updatedEntry in
             self?.updateEntry(updatedEntry)
         }
         let navigationController = UINavigationController(rootViewController: detailController)
-        navigationController.modalPresentationStyle = .fullScreen
+        navigationController.view.backgroundColor = .black
+        if #available(iOS 18.0, *) {
+            navigationController.preferredTransition = .zoom { [weak self] context in
+                guard let self,
+                      let navigationController = context.zoomedViewController as? UINavigationController,
+                      let detailController = navigationController.viewControllers.first as? EntryDetailViewController else {
+                    return nil
+                }
+                return self.sourceViewForEntryTransition(entryID: detailController.entryIDForTransition)
+            }
+            navigationController.modalPresentationStyle = .fullScreen
+            navigationController.transitioningDelegate = nil
+        } else {
+            detailTransitionSourceFrame = tableView.cellForRow(at: indexPath)?.superview?.convert(tableView.cellForRow(at: indexPath)?.frame ?? .zero, to: nil)
+            detailTransitionDelegate.sourceFrameProvider = { [weak self] in
+                self?.detailTransitionSourceFrame
+            }
+            navigationController.modalPresentationStyle = .custom
+            navigationController.transitioningDelegate = detailTransitionDelegate
+        }
         present(navigationController, animated: true)
     }
+
 
     func tableView(_ tableView: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
         let deleteAction = UIContextualAction(style: .destructive, title: "Удалить") { [weak self] _, _, completion in
@@ -2833,8 +3699,18 @@ final class EntryDetailViewController: UIViewController {
     private let kindLabel = UILabel()
     private let deadlineLabel = UILabel()
     private let addSubtaskButton = UIButton(type: .system)
+    private let revealPasswordButton = UIControl()
+    private let revealPasswordGlassView = UIVisualEffectView()
+    private let revealPasswordTitleLabel = UILabel()
     private let tableView = UITableView(frame: .zero, style: .insetGrouped)
     private let emptyLabel = UILabel()
+    private var tableTopConstraint: NSLayoutConstraint?
+    private var textViewHeightConstraint: NSLayoutConstraint?
+    private var addSubtaskHeightConstraint: NSLayoutConstraint?
+    private var revealPasswordHeightConstraint: NSLayoutConstraint?
+    private var deadlineHeightConstraint: NSLayoutConstraint?
+    private var isPasswordVisible = false
+    private var isPasswordVisibilityAnimating = false
     private let deadlineFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "ru_RU")
@@ -2845,6 +3721,7 @@ final class EntryDetailViewController: UIViewController {
 
     private var entry: VoiceEntry
     private let onSave: (VoiceEntry) -> Void
+    var entryIDForTransition: UUID { entry.id }
 
     init(entry: VoiceEntry, onSave: @escaping (VoiceEntry) -> Void) {
         self.entry = entry
@@ -2864,8 +3741,13 @@ final class EntryDetailViewController: UIViewController {
         updateEmptyState()
     }
 
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        updateTextViewHeight(animated: false)
+    }
+
     private func configureView() {
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .black
         title = entry.kind == .task ? "Задача" : entry.kind.title
         navigationItem.rightBarButtonItem = UIBarButtonItem(barButtonSystemItem: .close, target: self, action: #selector(handleClose))
         navigationItem.leftBarButtonItem = UIBarButtonItem(
@@ -2897,13 +3779,44 @@ final class EntryDetailViewController: UIViewController {
         textView.backgroundColor = .secondarySystemBackground
         textView.layer.cornerRadius = 16
         textView.textContainerInset = UIEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
-        textView.text = entry.text
+        textView.text = displayTextForCurrentEntry()
+
+        revealPasswordButton.translatesAutoresizingMaskIntoConstraints = false
+        revealPasswordButton.clipsToBounds = true
+        revealPasswordButton.layer.cornerCurve = .continuous
+        revealPasswordButton.layer.cornerRadius = 16
+        revealPasswordButton.addTarget(self, action: #selector(handleRevealPasswordTap), for: .touchUpInside)
+
+        revealPasswordGlassView.translatesAutoresizingMaskIntoConstraints = false
+        revealPasswordGlassView.isUserInteractionEnabled = false
+        revealPasswordGlassView.clipsToBounds = true
+        revealPasswordGlassView.layer.cornerCurve = .continuous
+        revealPasswordGlassView.layer.cornerRadius = 16
+        if #available(iOS 26.0, *) {
+            revealPasswordGlassView.effect = UIGlassEffect()
+        } else {
+            revealPasswordGlassView.effect = UIBlurEffect(style: .systemUltraThinMaterialDark)
+            revealPasswordGlassView.contentView.backgroundColor = UIColor.systemBackground.withAlphaComponent(0.78)
+            revealPasswordGlassView.layer.borderColor = UIColor.white.withAlphaComponent(0.22).cgColor
+            revealPasswordGlassView.layer.borderWidth = 1
+        }
+
+        revealPasswordTitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        revealPasswordTitleLabel.text = "Показать пароль"
+        revealPasswordTitleLabel.textColor = .label
+        revealPasswordTitleLabel.font = .preferredFont(forTextStyle: .body)
+        revealPasswordTitleLabel.textAlignment = .center
+        revealPasswordTitleLabel.numberOfLines = 1
+        revealPasswordTitleLabel.adjustsFontForContentSizeCategory = true
+        revealPasswordGlassView.contentView.addSubview(revealPasswordTitleLabel)
+        revealPasswordButton.addSubview(revealPasswordGlassView)
 
         addSubtaskButton.translatesAutoresizingMaskIntoConstraints = false
         addSubtaskButton.configuration = makeGlassButtonConfiguration(title: "Добавить подзадачу")
         addSubtaskButton.addTarget(self, action: #selector(handleAddSubtaskTap), for: .touchUpInside)
 
         tableView.translatesAutoresizingMaskIntoConstraints = false
+        tableView.backgroundColor = .clear
 
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
         emptyLabel.text = "Пока нет подзадач."
@@ -2913,10 +3826,17 @@ final class EntryDetailViewController: UIViewController {
 
         view.addSubview(kindLabel)
         view.addSubview(textView)
+        view.addSubview(revealPasswordButton)
         view.addSubview(deadlineLabel)
         view.addSubview(addSubtaskButton)
         view.addSubview(tableView)
         view.addSubview(emptyLabel)
+
+        revealPasswordHeightConstraint = revealPasswordButton.heightAnchor.constraint(equalToConstant: 44)
+        deadlineHeightConstraint = deadlineLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 0)
+        addSubtaskHeightConstraint = addSubtaskButton.heightAnchor.constraint(equalToConstant: 50)
+        textViewHeightConstraint = textView.heightAnchor.constraint(equalToConstant: 96)
+        tableTopConstraint = tableView.topAnchor.constraint(equalTo: addSubtaskButton.bottomAnchor, constant: 16)
 
         NSLayoutConstraint.activate([
             kindLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 20),
@@ -2926,18 +3846,34 @@ final class EntryDetailViewController: UIViewController {
             textView.topAnchor.constraint(equalTo: kindLabel.bottomAnchor, constant: 12),
             textView.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
             textView.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
-            textView.heightAnchor.constraint(equalToConstant: 180),
+            textViewHeightConstraint!,
 
-            deadlineLabel.topAnchor.constraint(equalTo: textView.bottomAnchor, constant: 12),
+            revealPasswordButton.topAnchor.constraint(equalTo: textView.bottomAnchor, constant: 12),
+            revealPasswordButton.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
+            revealPasswordButton.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
+            revealPasswordHeightConstraint!,
+
+            revealPasswordGlassView.topAnchor.constraint(equalTo: revealPasswordButton.topAnchor),
+            revealPasswordGlassView.leadingAnchor.constraint(equalTo: revealPasswordButton.leadingAnchor),
+            revealPasswordGlassView.trailingAnchor.constraint(equalTo: revealPasswordButton.trailingAnchor),
+            revealPasswordGlassView.bottomAnchor.constraint(equalTo: revealPasswordButton.bottomAnchor),
+
+            revealPasswordTitleLabel.centerXAnchor.constraint(equalTo: revealPasswordGlassView.contentView.centerXAnchor),
+            revealPasswordTitleLabel.centerYAnchor.constraint(equalTo: revealPasswordGlassView.contentView.centerYAnchor),
+            revealPasswordTitleLabel.leadingAnchor.constraint(greaterThanOrEqualTo: revealPasswordGlassView.contentView.leadingAnchor, constant: 14),
+            revealPasswordTitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: revealPasswordGlassView.contentView.trailingAnchor, constant: -14),
+
+            deadlineLabel.topAnchor.constraint(equalTo: revealPasswordButton.bottomAnchor, constant: 12),
             deadlineLabel.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
             deadlineLabel.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
+            deadlineHeightConstraint!,
 
             addSubtaskButton.topAnchor.constraint(equalTo: deadlineLabel.bottomAnchor, constant: 16),
             addSubtaskButton.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
             addSubtaskButton.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
-            addSubtaskButton.heightAnchor.constraint(equalToConstant: 50),
+            addSubtaskHeightConstraint!,
 
-            tableView.topAnchor.constraint(equalTo: addSubtaskButton.bottomAnchor, constant: 16),
+            tableTopConstraint!,
             tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
@@ -2947,6 +3883,8 @@ final class EntryDetailViewController: UIViewController {
             emptyLabel.leadingAnchor.constraint(greaterThanOrEqualTo: view.layoutMarginsGuide.leadingAnchor),
             emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: view.layoutMarginsGuide.trailingAnchor)
         ])
+
+        updatePasswordControls()
     }
 
     private func makeGlassButtonConfiguration(title: String) -> UIButton.Configuration {
@@ -3016,10 +3954,148 @@ final class EntryDetailViewController: UIViewController {
     }
 
     private func updateEmptyState() {
+        let isPasswordEntry = entry.kind == .password
         emptyLabel.text = "Пока нет подзадач."
-        emptyLabel.isHidden = !entry.subtasks.isEmpty
+        emptyLabel.isHidden = isPasswordEntry || !entry.subtasks.isEmpty
         tableView.isHidden = false
-        addSubtaskButton.isHidden = false
+        addSubtaskButton.isHidden = isPasswordEntry
+        addSubtaskHeightConstraint?.constant = isPasswordEntry ? 0 : 50
+        tableTopConstraint?.constant = isPasswordEntry ? 0 : 16
+    }
+
+    private func displayTextForCurrentEntry() -> String {
+        entry.kind == .password ? entry.passwordDetailText(isPasswordVisible: isPasswordVisible) : entry.text
+    }
+
+    private func passwordDetailText(passwordText: String) -> String {
+        guard let passwordParts = entry.passwordParts else {
+            return entry.text
+        }
+
+        return "От: \(passwordParts.service)\nПароль: \(passwordText)"
+    }
+
+    private func maskedPasswordText(for password: String) -> String {
+        String(repeating: "•", count: password.count)
+    }
+
+    private func updateTextViewHeight(animated: Bool) {
+        let availableWidth = view.layoutMarginsGuide.layoutFrame.width
+        guard availableWidth > 0 else {
+            return
+        }
+
+        let fittingSize = CGSize(width: availableWidth, height: CGFloat.greatestFiniteMagnitude)
+        let contentHeight = ceil(textView.sizeThatFits(fittingSize).height)
+        let minimumHeight: CGFloat = 72
+        let maximumHeight = max(140, view.bounds.height * 0.34)
+        let targetHeight = min(max(contentHeight, minimumHeight), maximumHeight)
+
+        textView.isScrollEnabled = contentHeight > maximumHeight
+        guard textViewHeightConstraint?.constant != targetHeight else {
+            return
+        }
+
+        textViewHeightConstraint?.constant = targetHeight
+        guard animated else {
+            return
+        }
+
+        UIView.animate(
+            withDuration: 0.24,
+            delay: 0,
+            options: [.beginFromCurrentState, .curveEaseInOut]
+        ) {
+            self.view.layoutIfNeeded()
+        }
+    }
+
+    private func updatePasswordControls() {
+        let isPasswordEntry = entry.kind == .password
+        revealPasswordButton.isHidden = !isPasswordEntry
+        revealPasswordHeightConstraint?.constant = isPasswordEntry ? 44 : 0
+        deadlineLabel.isHidden = isPasswordEntry
+        deadlineHeightConstraint?.constant = isPasswordEntry ? 0 : 0
+        revealPasswordTitleLabel.text = isPasswordVisible ? "Скрыть пароль" : "Показать пароль"
+        textView.text = displayTextForCurrentEntry()
+        updateTextViewHeight(animated: false)
+    }
+
+    private func animateRevealPasswordTitle(to visible: Bool) {
+        let nextTitle = visible ? "Скрыть пароль" : "Показать пароль"
+        let exitOffset: CGFloat = visible ? -5 : 5
+        let enterOffset: CGFloat = visible ? 5 : -5
+
+        UIView.animate(
+            withDuration: 0.14,
+            delay: 0,
+            options: [.beginFromCurrentState, .curveEaseIn]
+        ) {
+            self.revealPasswordTitleLabel.alpha = 0
+            self.revealPasswordTitleLabel.transform = CGAffineTransform(translationX: 0, y: exitOffset)
+        } completion: { _ in
+            self.revealPasswordTitleLabel.text = nextTitle
+            self.revealPasswordTitleLabel.transform = CGAffineTransform(translationX: 0, y: enterOffset)
+
+            UIView.animate(
+                withDuration: 0.24,
+                delay: 0,
+                usingSpringWithDamping: 0.88,
+                initialSpringVelocity: 0.08,
+                options: [.beginFromCurrentState, .curveEaseOut]
+            ) {
+                self.revealPasswordTitleLabel.alpha = 1
+                self.revealPasswordTitleLabel.transform = .identity
+            }
+        }
+    }
+
+    private func animatePasswordVisibilityChange(to visible: Bool) {
+        guard let password = entry.passwordParts?.password, !isPasswordVisibilityAnimating else {
+            isPasswordVisible = visible
+            updatePasswordControls()
+            return
+        }
+
+        isPasswordVisibilityAnimating = true
+        revealPasswordButton.isEnabled = false
+        animateRevealPasswordTitle(to: visible)
+        let passwordCharacters = Array(password)
+        let maskedCharacters = Array(maskedPasswordText(for: password))
+        let stepCount = max(passwordCharacters.count, maskedCharacters.count, 1)
+
+        for step in 0...stepCount {
+            DispatchQueue.main.asyncAfter(deadline: .now() + (Double(step) * 0.026)) { [weak self] in
+                guard let self else { return }
+                let visibleCount = visible ? step : max(stepCount - step, 0)
+                var animatedPassword = ""
+
+                for index in 0..<stepCount {
+                    if index < visibleCount, index < passwordCharacters.count {
+                        animatedPassword.append(passwordCharacters[index])
+                    } else if index < maskedCharacters.count {
+                        animatedPassword.append(maskedCharacters[index])
+                    } else {
+                        animatedPassword.append("•")
+                    }
+                }
+
+                self.textView.text = self.passwordDetailText(passwordText: animatedPassword)
+
+                if step == stepCount {
+                    self.isPasswordVisible = visible
+                    self.revealPasswordButton.isEnabled = true
+                    self.isPasswordVisibilityAnimating = false
+                    self.textView.text = self.displayTextForCurrentEntry()
+                    self.updateTextViewHeight(animated: true)
+                }
+            }
+        }
+    }
+
+    @objc
+    private func handleRevealPasswordTap() {
+        animatePasswordVisibilityChange(to: !isPasswordVisible)
     }
 
     @objc
@@ -3030,12 +4106,14 @@ final class EntryDetailViewController: UIViewController {
     @objc
     private func handleMoreTap() {
         let alert = UIAlertController(title: nil, message: nil, preferredStyle: .actionSheet)
-        alert.addAction(UIAlertAction(title: "Изменить текст", style: .default) { _ in
+        alert.addAction(UIAlertAction(title: self.entry.kind == .password ? "Изменить пароль" : "Изменить текст", style: .default) { _ in
             self.presentEditTextAlert()
         })
-        alert.addAction(UIAlertAction(title: self.entry.kind == .reminder ? "Изменить дату напоминания" : "Изменить срок выполнения", style: .default) { _ in
-            self.handleDeadlineTap()
-        })
+        if self.entry.kind != .password {
+            alert.addAction(UIAlertAction(title: self.entry.kind == .reminder ? "Изменить дату напоминания" : "Изменить срок выполнения", style: .default) { _ in
+                self.handleDeadlineTap()
+            })
+        }
         alert.addAction(UIAlertAction(title: "Поменять тип записи", style: .default) { _ in
             self.presentKindPicker()
         })
@@ -3050,25 +4128,53 @@ final class EntryDetailViewController: UIViewController {
 
     private func presentEditTextAlert() {
         let alert = UIAlertController(
-            title: "Изменить запись",
-            message: "Отредактируй текст и сохрани изменения.",
+            title: entry.kind == .password ? "Изменить пароль" : "Изменить запись",
+            message: entry.kind == .password ? nil : "Отредактируй текст и сохрани изменения.",
             preferredStyle: .alert
         )
-        alert.addTextField { textField in
-            textField.text = self.entry.text
-            textField.autocapitalizationType = .sentences
-            textField.clearButtonMode = .whileEditing
+        if entry.kind == .password {
+            let passwordParts = entry.passwordParts
+            alert.addTextField { textField in
+                textField.placeholder = "Введите пароль от:"
+                textField.text = passwordParts?.service
+                textField.autocapitalizationType = .sentences
+                textField.clearButtonMode = .whileEditing
+            }
+            alert.addTextField { textField in
+                textField.placeholder = "Введите пароль"
+                textField.text = passwordParts?.password
+                textField.autocapitalizationType = .none
+                textField.autocorrectionType = .no
+                textField.clearButtonMode = .whileEditing
+            }
+        } else {
+            alert.addTextField { textField in
+                textField.text = self.entry.text
+                textField.autocapitalizationType = .sentences
+                textField.clearButtonMode = .whileEditing
+            }
         }
 
         let saveAction = UIAlertAction(title: "Сохранить", style: .default) { [weak self, weak alert] _ in
             guard let self else { return }
-            guard let newText = alert?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !newText.isEmpty else {
-                return
+            let newText: String
+            if self.entry.kind == .password {
+                let service = alert?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let password = alert?.textFields?.dropFirst().first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !service.isEmpty, !password.isEmpty else {
+                    return
+                }
+                newText = "\(service)\n\(password)"
+            } else {
+                guard let editedText = alert?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !editedText.isEmpty else {
+                    return
+                }
+                newText = editedText
             }
 
             self.entry.text = newText
-            self.textView.text = newText
+            self.updatePasswordControls()
             self.onSave(self.entry)
             self.reminderScheduler.updateNotification(for: self.entry)
         }
@@ -3085,10 +4191,13 @@ final class EntryDetailViewController: UIViewController {
             let actionTitle = kind == entry.kind ? "\(kind.title) ✓" : kind.title
             alert.addAction(UIAlertAction(title: actionTitle, style: .default) { _ in
                 self.entry.kind = kind
+                self.isPasswordVisible = false
                 self.title = kind == .task ? "Задача" : kind.title
                 self.kindLabel.text = "Категория: \(kind.title)"
                 self.kindLabel.textColor = .label
                 self.refreshDeadlineLabel()
+                self.updatePasswordControls()
+                self.updateEmptyState()
                 self.onSave(self.entry)
                 self.reminderScheduler.updateNotification(for: self.entry)
 
@@ -3138,7 +4247,7 @@ final class EntryDetailViewController: UIViewController {
         blobView.translatesAutoresizingMaskIntoConstraints = false
         blobView.clipsToBounds = true
         blobView.layer.cornerCurve = .continuous
-        blobView.layer.cornerRadius = 28
+        blobView.layer.cornerRadius = 43
         blobView.transform = CGAffineTransform(scaleX: 0.82, y: 0.82)
         if #available(iOS 26.0, *) {
             let glassEffect = UIGlassEffect(style: .clear)
@@ -3152,8 +4261,8 @@ final class EntryDetailViewController: UIViewController {
         }
         container.addSubview(blobView)
 
-        let blobWidthConstraint = blobView.widthAnchor.constraint(equalToConstant: 118)
-        let blobHeightConstraint = blobView.heightAnchor.constraint(equalToConstant: 56)
+        let blobWidthConstraint = blobView.widthAnchor.constraint(equalToConstant: 86)
+        let blobHeightConstraint = blobView.heightAnchor.constraint(equalToConstant: 86)
 
         let highlightView = UIView()
         highlightView.translatesAutoresizingMaskIntoConstraints = false
